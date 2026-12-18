@@ -1,3 +1,4 @@
+use crate::lang::{fill, tr};
 use crate::own::Image;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -18,18 +19,22 @@ const FRESH: &str = "taskbar-system-hud.new";
 const APPS_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaskbarSystemHUD");
 const CLOSING: Duration = Duration::from_secs(10);
 
-const NEW: &str = "Install Taskbar System HUD?\n\n\
+const NEW: &str = texts!("Install Taskbar System HUD?\n\n\
     Yes: the meters are installed for your Windows account, start now, and start each time you sign in. \
     You can remove them in Settings, under Apps.\n\n\
-    No: the meters open this once and nothing is installed.";
-const NOT_INSTALLED: &str = "Taskbar System HUD could not be installed. If the meters are open, close them and try again.";
-const NOT_OPENED: &str = "Taskbar System HUD is installed, but Windows did not open it. You can try it from the Start menu.";
-const SERVICE_STAYS: &str = "The Intel CPU temperature service is still there, because removing it needs approval. \
+    No: the meters open this once and nothing is installed.");
+const NOT_INSTALLED: &str = texts!("Taskbar System HUD could not be installed. If the meters, their logs, their settings or an assistant that reads the log are open, close them and try again.");
+const NOT_OPENED: &str = texts!("Taskbar System HUD is installed, but Windows did not open it. You can try it from the Start menu.");
+const SERVICE_STAYS: &str = texts!("The Intel CPU temperature service is still there, because removing it needs approval. \
     Do you want to remove the meters without it?\n\n\
     Yes: the meters are removed and the service stays. It serves everyone who uses this computer, \
     so this is the right choice if somebody else still wants it.\n\n\
-    No: nothing is removed, and you can try again.";
-const NOT_GONE: &str = "Taskbar System HUD could not be closed, so it was not removed. Close the meters and try again.";
+    No: nothing is removed, and you can try again.");
+const NOT_GONE: &str = texts!("Taskbar System HUD could not be closed, so it was not removed. Close the meters, their logs, their settings and any assistant that reads the log, and try again.");
+
+const DELETE_LOGS: &str = texts!("Do you want to delete your logs as well?\n\n\
+    Yes: the logs and their archive are deleted for good.\n\n\
+    No: they stay in your own folder, under AppData\\Local\\Taskbar System HUD, and a later install can show them.");
 
 pub enum Next {
     ShowMeters,
@@ -47,7 +52,7 @@ pub fn begin() -> Next {
 
 fn finish(done: Result<(), &'static str>) -> Next {
     if let Err(why) = done {
-        ask(why, MB_ICONWARNING);
+        ask(tr(why), MB_ICONWARNING);
     }
     Next::Finished
 }
@@ -59,7 +64,7 @@ fn offer() -> Next {
     }
     let before = installed_version();
     if before.is_none() || !installed.exists() {
-        return match ask(NEW, MB_YESNOCANCEL | MB_ICONQUESTION) {
+        return match ask(tr(NEW), MB_YESNOCANCEL | MB_ICONQUESTION) {
             IDYES => finish(install()),
             IDNO => Next::ShowMeters,
             _ => Next::Finished,
@@ -78,11 +83,11 @@ fn offer() -> Next {
 }
 
 fn replace_question(before: &str) -> String {
-    format!(
-        "Taskbar System HUD {before} is already installed. Do you want to replace it with this one, {}?\n\n\
+    fill(
+        "Taskbar System HUD {0} is already installed. Do you want to replace it with this one, {1}?\n\n\
          Yes: it is replaced, and your choices are kept.\n\n\
          No: the installed one opens and nothing is changed.",
-        env!("CARGO_PKG_VERSION")
+        &[&before, &env!("CARGO_PKG_VERSION")],
     )
 }
 
@@ -113,12 +118,16 @@ pub fn is_installed() -> bool {
 }
 
 /// Used by the menu of a copy that is not installed. It runs on its own, because it closes the meters.
-/// The file is held until it has been started, so that nobody can put another one in its place.
 pub fn install_this() {
-    let started = Image::hold().and_then(|held| std::process::Command::new(held.path()?).arg(INSTALL).spawn().ok());
-    if started.is_none() {
-        std::thread::spawn(|| ask(NOT_INSTALLED, MB_ICONWARNING));
+    if !start_again(INSTALL) {
+        std::thread::spawn(|| ask(tr(NOT_INSTALLED), MB_ICONWARNING));
     }
+}
+
+/// Runs this program once more for another purpose. The file is held until it has been started, so that nobody can
+/// put another one in its place.
+pub fn start_again(ask: &str) -> bool {
+    Image::hold().and_then(|held| std::process::Command::new(held.path()?).arg(ask).spawn().ok()).is_some()
 }
 
 fn same(a: &Path, b: &Path) -> bool {
@@ -190,6 +199,22 @@ fn close_meters() -> bool {
     true
 }
 
+/// The log and settings windows run from the same file, which cannot be replaced or deleted while they are open.
+/// Each is asked once, because the log window may have a question of its own before it closes.
+fn close_windows() -> bool {
+    [crate::viewer::CLASS, crate::settings::CLASS].into_iter().all(|class| unsafe {
+        let Ok(window) = FindWindowW(class, None) else { return true };
+        let mut id = 0;
+        GetWindowThreadProcessId(window, Some(&mut id));
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, id);
+        let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        let Ok(process) = process else { return !IsWindow(Some(window)).as_bool() };
+        let closed = WaitForSingleObject(process, CLOSING.as_millis() as u32) == WAIT_OBJECT_0;
+        let _ = CloseHandle(process);
+        closed
+    })
+}
+
 fn meters_open() -> bool {
     unsafe {
         match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, crate::ONLY_ONE) {
@@ -206,10 +231,10 @@ fn install() -> Result<(), &'static str> {
     let path = installed_path().ok_or(NOT_INSTALLED)?;
     let first = installed_version().is_none() || !path.exists();
     let bytes = Image::hold().and_then(|mut i| i.bytes()).ok_or(NOT_INSTALLED)?;
-    if !close_meters() {
+    if !close_windows() || !close_meters() {
         return Err(NOT_INSTALLED);
     }
-    if put(&path, &bytes).is_none() {
+    if !crate::connector::close_all() || put(&path, &bytes).is_none() {
         // What was there before is still whole, so it is opened again.
         let _ = open(&path);
         return Err(NOT_INSTALLED);
@@ -264,7 +289,7 @@ fn make_shortcut(path: &Path) -> Option<()> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         link.SetPath(&HSTRING::from(path.as_os_str())).ok()?;
         link.SetWorkingDirectory(&HSTRING::from(path.parent()?.as_os_str())).ok()?;
-        link.SetDescription(w!("CPU, RAM, GPU and network meters on the taskbar")).ok()?;
+        link.SetDescription(&HSTRING::from(tr("CPU, RAM, GPU and network meters on the taskbar"))).ok()?;
         link.cast::<IPersistFile>().ok()?.Save(&HSTRING::from(shortcut_path()?.as_os_str()), true).ok()
     }
 }
@@ -272,12 +297,25 @@ fn make_shortcut(path: &Path) -> Option<()> {
 fn uninstall() -> Result<(), &'static str> {
     // First, while the program that can do it is still here.
     if crate::helper::added() && !crate::helper::remove_and_wait() {
-        if ask(SERVICE_STAYS, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        if ask(tr(SERVICE_STAYS), MB_YESNO | MB_ICONQUESTION) != IDYES {
             return Ok(());
         }
     }
-    if !close_meters() {
+    if !close_windows() || !close_meters() {
         return Err(NOT_GONE);
+    }
+    if !crate::connector::close_all() {
+        if let Some(path) = installed_path() {
+            let _ = open(&path);
+        }
+        return Err(NOT_GONE);
+    }
+    if let Some(folder) = crate::log::folder().filter(|_| crate::log::size() > 0) {
+        if ask(tr(DELETE_LOGS), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
+            && !crate::log::delete_all(&folder)
+        {
+            ask(&fill("Some of the logs are in use and could not be deleted. They are in {0}.", &[&folder.display()]), MB_ICONWARNING);
+        }
     }
     if let Some(path) = installed_path() {
         crate::forget_startup_of(&path);

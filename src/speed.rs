@@ -17,6 +17,9 @@ const WINDOW: f64 = 0.4;
 const LOOK: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(10 * 60);
 
+const LAST_MINUTE: PCWSTR = w!("LastSpeedCheck");
+const LAST_SPEED: PCWSTR = w!("LastSpeed");
+
 static ASK: OnceLock<Sender<()>> = OnceLock::new();
 static ON: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -51,10 +54,15 @@ pub fn start(shared: Arc<Mutex<Readings>>) {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         let mut asked_for = false;
+        // A check from before a restart still counts until its next turn.
+        let mut earlier = last_check().filter(|l| on() && !due(l.0, local_minute(), crate::choices::now().every, true, RETRY));
         loop {
-            let hour = local_hour();
+            let mut measured = local_minute();
             let mut settled = true;
-            if on() && crate::net_on() && (asked_for || !metered()) {
+            if let Some((minute, top)) = earlier.take() {
+                measured = minute;
+                shared.lock().unwrap().net_top = top;
+            } else if on() && crate::net_on() && (asked_for || !metered()) {
                 STARTED.fetch_add(1, Ordering::SeqCst);
                 RUNNING.store(true, Ordering::SeqCst);
                 let mut spent = 0;
@@ -62,6 +70,9 @@ pub fn start(shared: Arc<Mutex<Readings>>) {
                 RUNNING.store(false, Ordering::SeqCst);
                 shared.lock().unwrap().net_top = top;
                 settled = settles(top, spent);
+                if settled {
+                    remember(measured, top);
+                }
             }
             while asked.try_recv().is_ok() {}
             let ended = Instant::now();
@@ -69,7 +80,7 @@ pub fn start(shared: Arc<Mutex<Readings>>) {
                 if asked.recv_timeout(LOOK).is_ok() {
                     break true;
                 }
-                if due(hour, local_hour(), settled, ended.elapsed()) {
+                if due(measured, local_minute(), crate::choices::now().every, settled, ended.elapsed()) {
                     break false;
                 }
             };
@@ -91,17 +102,32 @@ fn costs_money(cost: u32) -> bool {
     cost != NLM_CONNECTION_COST_UNKNOWN.0 as u32 && cost & NLM_CONNECTION_COST_UNRESTRICTED.0 as u32 == 0
 }
 
-fn local_hour() -> (u16, u16) {
+/// The minute of the last check, and its result if it had one.
+fn last_check() -> Option<(i64, Option<f64>)> {
+    let read = |name| crate::read_number(crate::OWN_KEY, name);
+    Some((read(LAST_MINUTE)? as i64, read(LAST_SPEED).filter(|r| *r > 0).map(|r| r as f64 * 1024.0)))
+}
+
+fn remember(minute: i64, top: Option<f64>) {
+    let _ = crate::save_number(LAST_SPEED, top.map_or(0, |t| (t / 1024.0).max(1.0) as u32));
+    let _ = crate::save_number(LAST_MINUTE, minute as u32);
+}
+
+/// Minutes since 1970 by the clock on the wall, so that an hourly check comes at the top of the hour.
+fn local_minute() -> i64 {
     let t = unsafe { GetLocalTime() };
-    (t.wDay, t.wHour)
+    crate::dates::to_days(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 1440 + t.wHour as i64 * 60 + t.wMinute as i64
 }
 
-fn due(measured: (u16, u16), now: (u16, u16), settled: bool, since: Duration) -> bool {
-    now != measured || (!settled && since >= RETRY)
+fn due(measured: i64, now: i64, every: u32, settled: bool, since: Duration) -> bool {
+    let turn = |minute: i64| minute.div_euclid(every.max(1) as i64);
+    // Windows sets the clock back by a moment now and then. That is not a new turn.
+    let nudged = (1..10).contains(&(measured - now));
+    (turn(now) != turn(measured) && !nudged) || (!settled && since >= RETRY)
 }
 
-/// A check that broke off after some data had arrived is not repeated until the next hour, so that
-/// the program never fetches more by itself than one full download an hour.
+/// A check that broke off after some data had arrived is not repeated until its next turn, so that the program
+/// never fetches more by itself than one full download each time.
 fn settles(top: Option<f64>, spent: u64) -> bool {
     top.is_some() || spent > 0
 }
@@ -210,18 +236,24 @@ mod tests {
     }
 
     #[test]
-    fn a_check_is_due_when_the_hour_turns() {
+    fn a_check_is_due_when_its_turn_comes() {
         let minute = Duration::from_secs(60);
-        assert!(!due((16, 11), (16, 11), true, minute * 59));
-        assert!(due((16, 11), (16, 12), true, minute));
-        assert!(due((16, 23), (17, 0), true, minute));
-        assert!(due((16, 11), (17, 11), true, minute));
-        assert!(!due((16, 11), (16, 11), false, minute * 9));
-        assert!(due((16, 11), (16, 11), false, minute * 10));
+        let at = |day: i64, hour: i64, m: i64| day * 1440 + hour * 60 + m;
+        assert!(!due(at(16, 11, 0), at(16, 11, 59), 60, true, minute * 59));
+        assert!(due(at(16, 11, 59), at(16, 12, 0), 60, true, minute));
+        assert!(due(at(16, 23, 10), at(17, 0, 0), 60, true, minute));
+        assert!(!due(at(16, 11, 0), at(16, 11, 9), 60, false, minute * 9));
+        assert!(due(at(16, 11, 0), at(16, 11, 10), 60, false, minute * 10));
+        assert!(!due(at(16, 11, 10), at(16, 11, 14), 5, true, minute * 4));
+        assert!(due(at(16, 11, 10), at(16, 11, 15), 5, true, minute * 5));
+        assert!(!due(at(16, 1, 0), at(16, 23, 59), 1440, true, minute * 1379));
+        assert!(due(at(16, 1, 0), at(17, 0, 0), 1440, true, minute * 1380));
+        assert!(!due(at(16, 12, 0), at(16, 11, 59), 60, true, minute));
+        assert!(due(at(16, 12, 0), at(16, 11, 0), 60, true, minute));
     }
 
     #[test]
-    fn a_download_that_broke_off_waits_for_the_next_hour() {
+    fn a_download_that_broke_off_waits_for_its_next_turn() {
         assert!(settles(Some(1.0), 50_000_000));
         assert!(settles(None, 1));
         assert!(!settles(None, 0));

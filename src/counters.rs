@@ -42,6 +42,17 @@ impl Counters {
             return None;
         }
         let load = busiest_engine(&values(self.engines)?);
+        let busiest = self.busiest_adapter()?;
+        let memory = busiest.map_or(Memory { used: 0, total: 0 }, |(name, (own, borrowed))| {
+            let capacity = self.capacities.iter().find(|c| name.starts_with(&c.luid));
+            in_use(own as u64, borrowed as u64, capacity.map(|c| (c.own, c.borrowed)))
+        });
+        let heat = crate::heat::graphics();
+        Some(Graphics { load, memory, celsius: heat.map(|h| h.0), limit: heat.and_then(|h| h.1) })
+    }
+
+    /// The chip with the most memory in use, which is the one that the meter measures.
+    fn busiest_adapter(&self) -> Option<Option<(String, (f64, f64))>> {
         let mut adapters: HashMap<String, (f64, f64)> = HashMap::new();
         for (name, bytes) in values(self.dedicated)? {
             adapters.entry(name.to_lowercase()).or_default().0 += bytes;
@@ -49,13 +60,12 @@ impl Counters {
         for (name, bytes) in values(self.shared)? {
             adapters.entry(name.to_lowercase()).or_default().1 += bytes;
         }
-        let busiest = adapters.into_iter().max_by(|a, b| (a.1 .0 + a.1 .1).total_cmp(&(b.1 .0 + b.1 .1)));
-        let memory = busiest.map_or(Memory { used: 0, total: 0 }, |(name, (own, borrowed))| {
-            let capacity = self.capacities.iter().find(|c| name.starts_with(&c.luid));
-            in_use(own as u64, borrowed as u64, capacity.map(|c| (c.own, c.borrowed)))
-        });
-        let heat = crate::heat::graphics();
-        Some(Graphics { load, memory, celsius: heat.map(|h| h.0), limit: heat.and_then(|h| h.1) })
+        Some(adapters.into_iter().max_by(|a, b| (a.1 .0 + a.1 .1).total_cmp(&(b.1 .0 + b.1 .1))))
+    }
+
+    pub fn name(&self) -> Option<String> {
+        let busiest = self.busiest_adapter()??.0;
+        self.capacities.iter().find(|c| busiest.starts_with(&c.luid))?.name.clone()
     }
 }
 

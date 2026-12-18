@@ -1,0 +1,277 @@
+//! The totals for the stretches of time a person picks on the log window's graphs: Shift and drag picks one, Ctrl
+//! as well adds more. Averages are weighted by the readings each row stands for, so a five-minute average far out
+//! counts for the rows it holds and no more.
+
+use crate::dates::{day_of, DAY_SECONDS};
+use crate::heat::Unit;
+use crate::lang::{fill, tr};
+use crate::pack::*;
+use crate::shelf::Shelf;
+use crate::span::Span;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Percent,
+    Heat,
+    Count,
+}
+
+/// What is summed: its name, its column, the column of its highest values, and how it is written.
+const MEASURES: [(&str, usize, usize, Kind); 7] = [
+    ("CPU", CPU, CPU_MOST, Kind::Percent),
+    ("RAM", RAM, RAM, Kind::Percent),
+    ("GPU", GPU, GPU_MOST, Kind::Percent),
+    (texts!("GPU memory"), GPU_MEMORY, GPU_MEMORY, Kind::Percent),
+    (texts!("CPU temperature"), CPU_HEAT, CPU_HEAT, Kind::Heat),
+    (texts!("GPU temperature"), GPU_HEAT, GPU_HEAT, Kind::Heat),
+    (texts!("Processes"), PROCESSES, PROCESSES, Kind::Count),
+];
+
+#[derive(Clone, Copy, Default, Debug)]
+struct Sum {
+    total: f64,
+    rows: f64,
+    most: f64,
+}
+
+#[derive(Default, Debug)]
+pub struct Totals {
+    /// The seconds of the picked stretches, and the seconds of them that the log has readings for.
+    pub picked: f64,
+    pub covered: i64,
+    pub stretches: usize,
+    sums: [Sum; MEASURES.len()],
+    pub down: f64,
+    pub up: f64,
+}
+
+/// Puts the stretches in order and joins those that overlap, so that no time is counted twice.
+pub fn join(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.retain(|s| s.long() > 0.0);
+    spans.sort_by(|a, b| a.from.total_cmp(&b.from));
+    let mut joined: Vec<Span> = Vec::new();
+    for s in spans {
+        match joined.last_mut() {
+            Some(last) if s.from <= last.to => last.to = last.to.max(s.to),
+            _ => joined.push(s),
+        }
+    }
+    joined
+}
+
+fn decode(kind: Kind, v: u8) -> f64 {
+    match kind {
+        Kind::Percent => to_percent(v),
+        Kind::Heat => v as f64,
+        Kind::Count => to_count(v),
+    }
+}
+
+/// Adds up what the shelf holds for the stretches: row by row where it has them, else from its five-minute averages.
+pub fn totals(shelf: &Shelf, spans: &[Span], close: bool) -> Totals {
+    let spans = join(spans.to_vec());
+    let mut t = Totals { stretches: spans.len(), ..Default::default() };
+    for span in &spans {
+        t.picked += span.long();
+        let (from, to) = (span.from as i64, span.to as i64);
+        for day in day_of(from)..=day_of(to - 1) {
+            let Some(sheet) = shelf.sheet(day, close) else { continue };
+            for (i, row) in sheet.rows.iter().enumerate() {
+                let start = day * DAY_SECONDS + i as i64 * sheet.step;
+                let Some(row) = row.filter(|_| start >= from && start < to) else { continue };
+                let rows = sheet.counts.get(i).copied().unwrap_or(1).max(1) as f64;
+                t.add(&row, rows, sheet.filled.get(i));
+            }
+        }
+    }
+    t
+}
+
+impl Totals {
+    /// Adds one row, which stands for `rows` rows of the log; far out, `filled` says how many of them had each column.
+    fn add(&mut self, row: &Row, rows: f64, filled: Option<&[u8; COLUMNS]>) {
+        self.covered += rows as i64 * STEP;
+        let had = |column: usize| filled.map_or(rows, |f| f[column] as f64);
+        for (sum, (_, column, most, kind)) in self.sums.iter_mut().zip(MEASURES) {
+            if row[column] == NONE {
+                continue;
+            }
+            sum.total += decode(kind, row[column]) * had(column);
+            sum.rows += had(column);
+            let high = if row[most] == NONE { row[column] } else { row[most] };
+            sum.most = sum.most.max(decode(kind, high));
+        }
+        if row[DOWN] != NONE {
+            self.down += to_rate(row[DOWN]) * had(DOWN) * STEP as f64;
+        }
+        if row[UP] != NONE {
+            self.up += to_rate(row[UP]) * had(UP) * STEP as f64;
+        }
+    }
+
+    /// The summary in lines, in the window's language.
+    pub fn lines(&self, unit: Unit) -> Vec<String> {
+        let unit = if unit == Unit::Off { Unit::Celsius } else { unit };
+        let mut lines = vec![if self.stretches > 1 {
+            fill("{0} stretches, {1} in all. Readings cover {2}.", &[&self.stretches, &long(self.picked as i64), &long(self.covered)])
+        } else {
+            fill("Picked: {0}. Readings cover {1}.", &[&long(self.picked as i64), &long(self.covered)])
+        }];
+        if self.covered == 0 {
+            lines.push(tr("There are no readings in what you picked.").into());
+            return lines;
+        }
+        for (sum, (name, _, _, kind)) in self.sums.iter().zip(MEASURES) {
+            if sum.rows == 0.0 {
+                continue;
+            }
+            let write = |v: f64| match kind {
+                Kind::Percent => format!("{v:.0}%"),
+                Kind::Heat => unit.write(v).unwrap_or_default(),
+                Kind::Count => format!("{v:.0}"),
+            };
+            lines.push(fill("{0}: average {1}, highest {2}", &[&tr(name), &write(sum.total / sum.rows), &write(sum.most)]));
+        }
+        if self.down > 0.0 || self.up > 0.0 {
+            lines.push(fill("Downloaded about {0}, uploaded about {1}", &[&amount(self.down), &amount(self.up)]));
+        }
+        lines
+    }
+}
+
+fn amount(bytes: f64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes;
+    let mut i = 0;
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if v >= 100.0 || i == 0 {
+        format!("{v:.0} {}", units[i])
+    } else {
+        format!("{v:.1} {}", units[i])
+    }
+}
+
+fn long(seconds: i64) -> String {
+    match (seconds / 3600, seconds % 3600 / 60) {
+        (0, m) => fill("{0} min", &[&m]),
+        (h, 0) => fill("{0} h", &[&h]),
+        (h, m) => fill("{0} h {1} min", &[&h, &m]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shelf::Sheet;
+    use std::sync::Arc;
+
+    #[test]
+    fn overlapping_stretches_are_counted_once() {
+        let s = |from: f64, to: f64| Span { from, to };
+        assert_eq!(join(vec![s(50.0, 80.0), s(0.0, 60.0), s(100.0, 110.0), s(5.0, 5.0)]), vec![s(0.0, 80.0), s(100.0, 110.0)]);
+    }
+
+    #[test]
+    fn the_totals_weigh_each_row_by_the_readings_it_holds() {
+        let day = 20_000;
+        let mut rows = vec![None; ROWS];
+        let mut row = EMPTY;
+        (row[CPU], row[CPU_MOST], row[DOWN], row[PROCESSES]) = (from_percent(20.0), from_percent(90.0), from_rate(1e6), from_count(300.0));
+        for r in rows.iter_mut().take(12) {
+            *r = Some(row);
+        }
+        let mut busy = EMPTY;
+        (busy[CPU], busy[CPU_MOST]) = (from_percent(80.0), from_percent(80.0));
+        rows[12] = Some(busy);
+        let mut shelf = Shelf::default();
+        shelf.close.insert(day, Arc::new(Sheet::close(rows)));
+        let start = (day * DAY_SECONDS) as f64;
+        // Two stretches that overlap: the first 130 seconds hold all thirteen rows.
+        let t = totals(&shelf, &[Span { from: start, to: start + 100.0 }, Span { from: start + 50.0, to: start + 130.0 }], true);
+        assert_eq!((t.stretches, t.covered, t.picked), (1, 130, 130.0));
+        let cpu = t.sums[0];
+        assert!((cpu.total / cpu.rows - (20.0 * 12.0 + 80.0) / 13.0).abs() < 0.01, "{cpu:?}");
+        assert_eq!(cpu.most, 90.0);
+        // Twelve rows of ten seconds at about 1 MB/s.
+        assert!((t.down / 120e6 - 1.0).abs() < 0.05, "{}", t.down);
+        assert!((t.sums[6].total / t.sums[6].rows - 300.0).abs() < 6.0);
+        assert!(t.lines(Unit::Celsius).len() >= 4);
+        let none = totals(&shelf, &[Span { from: start + 5000.0, to: start + 6000.0 }], true);
+        assert_eq!((none.covered, none.lines(Unit::Celsius).len()), (0, 2));
+    }
+
+    /// Hours and minutes inside a sentence leave no doubled full stop, in German as elsewhere.
+    #[test]
+    fn r6_no_doubled_full_stop_in_german() {
+        use crate::lang::Lang;
+        let l = Lang::De;
+        let picked = l.fill("{0} h {1} min", &[&25, &30]);
+        let covered = l.fill("{0} h {1} min", &[&18, &30]);
+        let one = l.fill("Picked: {0}. Readings cover {1}.", &[&picked, &covered]);
+        let many = l.fill("{0} stretches, {1} in all. Readings cover {2}.", &[&3, &picked, &covered]);
+        println!("{one}\n{many}");
+        assert!(!one.contains("..") && !many.contains(".."), "{one} / {many}");
+    }
+
+    /// The strip's first line, in bold, has the width to itself and fits three rows of a narrow window; the other
+    /// lines fit their columns. Measured with GDI's Segoe UI at the log window's sizes, as an approximation of
+    /// DirectWrite.
+    #[test]
+    fn r5_the_first_line_fits_its_column() {
+        use crate::lang::Lang;
+        let mut wrong = Vec::new();
+        for l in [Lang::En, Lang::De, Lang::Fr, Lang::Es] {
+            let look = crate::look::Look::new_in(96, l);
+            let t = |h: i64, m: i64| l.fill("{0} h {1} min", &[&h, &m]);
+            let first = l.fill("{0} stretches, {1} in all. Readings cover {2}.", &[&3, &t(25, 30), &t(18, 30)]);
+            let rest = [
+                l.fill("{0}: average {1}, highest {2}", &[&l.tr("GPU temperature"), &"47\u{b0}C", &"73\u{b0}C"]),
+                l.fill("{0}: average {1}, highest {2}", &[&l.tr("CPU temperature"), &"55\u{b0}C", &"81\u{b0}C"]),
+                l.fill("Downloaded about {0}, uploaded about {1}", &[&"34.3 GB", &"2.9 GB"]),
+            ];
+            // Since the fix the first line has the width to itself and wraps to at most three rows; in a narrow
+            // window (360 wide) it must fit those, and every other line must fit its own column.
+            let column = rest.iter().map(|r| unsafe { look.measure(false, r, None).0 }).max().unwrap() + 28;
+            let bold = unsafe { look.measure(true, &first, None).0 };
+            println!("{l:?}: first line {bold} across 360, column {column}: {first}");
+            if bold > 3 * 360 || rest.iter().any(|r| unsafe { look.measure(false, r, None).0 } > column) {
+                wrong.push(format!("{l:?}: {bold} > {}", 3 * 360));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Far out, the network's amounts count only the readings that had the network, which may be missing from part
+    /// of a five-minute row (during a speed check, or with Net turned off).
+    #[test]
+    fn r7_five_minute_rows_count_network_seconds_they_did_not_have() {
+        let day = 20_000;
+        let mut rows = vec![None; ROWS];
+        for (i, r) in rows.iter_mut().take(30).enumerate() {
+            let mut row = EMPTY;
+            row[CPU] = from_percent(10.0);
+            if i < 15 {
+                row[DOWN] = from_rate(1e6);
+            }
+            *r = Some(row);
+        }
+        let mut shelf = Shelf::default();
+        shelf.wide.insert(day, Arc::new(crate::shelf::widen_for_tests(&rows)));
+        shelf.close.insert(day, Arc::new(Sheet::close(rows)));
+        let start = (day * DAY_SECONDS) as f64;
+        let stretch = [Span { from: start, to: start + 3600.0 }];
+        let (close, far) = (totals(&shelf, &stretch, true), totals(&shelf, &stretch, false));
+        println!("downloaded, row by row: {:.0} MB; from five-minute rows: {:.0} MB", close.down / 1e6, far.down / 1e6);
+        assert!((far.down / close.down - 1.0).abs() < 0.1, "{} against {}", far.down, close.down);
+    }
+
+    #[test]
+    fn amounts_are_written_plainly() {
+        assert_eq!(amount(512.0), "512 B");
+        assert_eq!(amount(1.5 * 1024.0 * 1024.0), "1.5 MB");
+        assert_eq!(amount(300.0 * 1024.0 * 1024.0 * 1024.0), "300 GB");
+    }
+}

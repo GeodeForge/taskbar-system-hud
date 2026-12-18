@@ -13,8 +13,8 @@ pub enum Unit {
 }
 
 impl Unit {
-    pub const CHOICES: [(Unit, PCWSTR); 3] =
-        [(Unit::Celsius, w!("°C")), (Unit::Fahrenheit, w!("°F")), (Unit::Off, w!("Off"))];
+    /// The menu's choices; the names go through lang::tr, which leaves the two units as they are.
+    pub const CHOICES: [(Unit, &'static str); 3] = [(Unit::Celsius, "°C"), (Unit::Fahrenheit, "°F"), (Unit::Off, texts!("Off"))];
 
     pub fn from_saved(saved: Option<u32>) -> Unit {
         match saved {
@@ -51,9 +51,16 @@ pub fn sane_limit(celsius: f64) -> Option<f64> {
     (70.0..=125.0).contains(&celsius).then_some(celsius)
 }
 
+/// How warm a reading is for its part, from 0 (cool, shown blue) through 0.5 (normal, green) to 1 (at its limit,
+/// red): cool at 50 degrees or more below the limit, normal from 40 to 20 below, and at the limit 3 below it,
+/// blended between.
 pub fn warmth(celsius: f64, limit: Option<f64>) -> f64 {
     let left = limit.unwrap_or(USUAL_LIMIT) - celsius;
-    let warmth = if left > 15.0 { (35.0 - left) / 40.0 } else { 0.5 + (15.0 - left) / 24.0 };
+    let warmth = match left {
+        l if l > 40.0 => (50.0 - l) / 20.0,
+        l if l >= 20.0 => 0.5,
+        l => 0.5 + (20.0 - l) / 34.0,
+    };
     warmth.clamp(0.0, 1.0)
 }
 
@@ -158,10 +165,16 @@ pub fn graphics() -> Option<(f64, Option<f64>)> {
     hottest
 }
 
+fn until_zero(wide: &[u16]) -> String {
+    let end = wide.iter().position(|c| *c == 0).unwrap_or(wide.len());
+    String::from_utf16_lossy(&wide[..end])
+}
+
 pub struct Capacity {
     pub luid: String,
     pub own: u64,
     pub borrowed: u64,
+    pub name: Option<String>,
 }
 
 pub fn capacities() -> Vec<Capacity> {
@@ -169,10 +182,12 @@ pub fn capacities() -> Vec<Capacity> {
     each_adapter(|adapter| {
         if let Some(size) = ask::<D3DKMT_SEGMENTSIZEINFO>(adapter, KMTQAITYPE_GETSEGMENTSIZE) {
             let luid = adapter.AdapterLuid;
+            let about = ask::<D3DKMT_ADAPTERREGISTRYINFO>(adapter, KMTQAITYPE_ADAPTERREGISTRYINFO);
             found.push(Capacity {
                 luid: format!("luid_0x{:08x}_0x{:08x}", luid.HighPart, luid.LowPart),
                 own: size.DedicatedVideoMemorySize,
                 borrowed: size.DedicatedSystemMemorySize + size.SharedSystemMemorySize,
+                name: about.map(|a| until_zero(&a.AdapterString)).filter(|n| !n.is_empty()),
             });
         }
     });
@@ -218,11 +233,13 @@ mod tests {
 
     #[test]
     fn warmth_follows_the_distance_to_the_limit() {
-        assert_eq!(warmth(50.0, Some(95.0)), 0.0);
-        assert_eq!(warmth(80.0, Some(95.0)), 0.5);
+        assert_eq!(warmth(40.0, Some(95.0)), 0.0);
+        assert_eq!(warmth(45.0, Some(95.0)), 0.0);
+        assert_eq!(warmth(50.0, Some(95.0)), 0.25);
+        assert_eq!((warmth(55.0, Some(95.0)), warmth(75.0, Some(95.0))), (0.5, 0.5));
         assert_eq!(warmth(92.0, Some(95.0)), 1.0);
-        assert_eq!(warmth(80.0, None), 0.5);
-        assert!(warmth(80.0, Some(105.0)) < 0.5);
+        assert_eq!(warmth(65.0, None), 0.5);
+        assert!(warmth(85.0, Some(105.0)) < warmth(85.0, Some(95.0)));
         assert!((1..120).all(|c| warmth(c as f64, None) <= warmth(c as f64 + 1.0, None)));
         assert_eq!((sane_limit(0.0), sane_limit(95.0)), (None, Some(95.0)));
     }

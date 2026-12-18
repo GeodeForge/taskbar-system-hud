@@ -1,0 +1,404 @@
+//! What the settings and the log window have in common: colours that follow Windows, fonts, and buttons drawn in them.
+
+use crate::read_number;
+use windows::core::{w, BOOL, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const DWM_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\DWM");
+const BOX_EMPTY: &str = "\u{e739}";
+const BOX_FULL: &str = "\u{e73b}";
+const TICK: &str = "\u{e73e}";
+const RING: &str = "\u{ecca}";
+const RING_FULL: &str = "\u{eccb}";
+
+pub type Rgb = (u8, u8, u8);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Palette {
+    pub dark: bool,
+    pub page: Rgb,
+    pub paper: Rgb,
+    pub ink: Rgb,
+    pub soft: Rgb,
+    pub grid: Rgb,
+    pub edge: Rgb,
+    pub accent: Rgb,
+    pub on_accent: Rgb,
+    pub series: [Rgb; 3],
+}
+
+impl Palette {
+    const LIGHT: Palette = Palette {
+        dark: false,
+        page: (0xf9, 0xf9, 0xf9),
+        paper: (0xff, 0xff, 0xff),
+        ink: (0x19, 0x19, 0x19),
+        soft: (0x66, 0x66, 0x66),
+        grid: (0xe7, 0xe7, 0xe7),
+        edge: (0xc2, 0xc2, 0xc2),
+        accent: (0x23, 0x70, 0xcd),
+        on_accent: (0xff, 0xff, 0xff),
+        series: [(0x25, 0x7d, 0xe0), (0xf4, 0x72, 0x30), (0x00, 0xb8, 0x94)],
+    };
+    const DARK: Palette = Palette {
+        dark: true,
+        page: (0x0b, 0x0b, 0x0b),
+        paper: (0x19, 0x19, 0x19),
+        ink: (0xef, 0xef, 0xef),
+        soft: (0x9c, 0x9c, 0x9c),
+        grid: (0x30, 0x30, 0x30),
+        edge: (0x47, 0x47, 0x47),
+        accent: (0x33, 0x8c, 0xed),
+        on_accent: (0x0b, 0x0b, 0x0b),
+        series: [(0x33, 0x8c, 0xed), (0xe7, 0x66, 0x24), (0x00, 0xa8, 0x88)],
+    };
+
+    pub fn plain(dark: bool) -> Palette {
+        if dark {
+            Palette::DARK
+        } else {
+            Palette::LIGHT
+        }
+    }
+
+    /// The colours Windows is set to now: light or dark for apps, the accent, or a contrast theme.
+    pub fn now() -> Palette {
+        if high_contrast() {
+            return Palette::contrast();
+        }
+        let light = read_number(crate::THEME_KEY, w!("AppsUseLightTheme")) != Some(0);
+        let mut p = Palette::plain(!light);
+        if let Some(saved) = read_number(DWM_KEY, w!("AccentColor")) {
+            let accent = (saved as u8, (saved >> 8) as u8, (saved >> 16) as u8);
+            // An accent that would vanish against the window is left out.
+            if contrast(accent, p.page) >= 2.5 {
+                p.accent = accent;
+                p.on_accent = readable_on(accent);
+            }
+        }
+        p
+    }
+
+    fn contrast() -> Palette {
+        let system = |i| {
+            let c = unsafe { GetSysColor(i) };
+            (c as u8, (c >> 8) as u8, (c >> 16) as u8)
+        };
+        let (paper, ink, mark) = (system(COLOR_WINDOW), system(COLOR_WINDOWTEXT), system(COLOR_HIGHLIGHT));
+        let dark = contrast(paper, (0, 0, 0)) < contrast(paper, (255, 255, 255));
+        let base = Palette::plain(dark);
+        Palette {
+            page: paper,
+            paper,
+            ink,
+            soft: ink,
+            edge: ink,
+            accent: mark,
+            on_accent: system(COLOR_HIGHLIGHTTEXT),
+            ..base
+        }
+    }
+}
+
+fn high_contrast() -> bool {
+    let size = size_of::<HIGHCONTRASTW>() as u32;
+    let mut state = HIGHCONTRASTW { cbSize: size, ..Default::default() };
+    let into = &mut state as *mut HIGHCONTRASTW as *mut _;
+    let asked = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, Some(into), Default::default()) };
+    asked.is_ok() && state.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let part = |v: u8| {
+        let v = v as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let bright = |c: Rgb| 0.2126 * part(c.0) + 0.7152 * part(c.1) + 0.0722 * part(c.2) + 0.05;
+    (bright(a) / bright(b)).max(bright(b) / bright(a))
+}
+
+fn readable_on(c: Rgb) -> Rgb {
+    let (white, black) = ((0xff, 0xff, 0xff), (0x0b, 0x0b, 0x0b));
+    if contrast(c, white) >= contrast(c, black) {
+        white
+    } else {
+        black
+    }
+}
+
+fn mix(a: Rgb, b: Rgb, part: f64) -> Rgb {
+    let one = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * part).round() as u8;
+    (one(a.0, b.0), one(a.1, b.1), one(a.2, b.2))
+}
+
+pub fn gdi(c: Rgb) -> COLORREF {
+    COLORREF(c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16)
+}
+
+/// The brushes and fonts for one window at one scale and in one set of colours.
+pub struct Look {
+    pub palette: Palette,
+    pub scale: f32,
+    pub text: HFONT,
+    pub bold: HFONT,
+    icons: HFONT,
+    pub page: HBRUSH,
+    pub field: HBRUSH,
+}
+
+impl Look {
+    pub fn new(dpi: u32) -> Look {
+        Look::new_in(dpi, crate::lang::current())
+    }
+
+    /// The look with the font that suits a language; the tests measure every language this way.
+    pub fn new_in(dpi: u32, language: crate::lang::Lang) -> Look {
+        let palette = Palette::now();
+        let scale = dpi.max(96) as f32 / 96.0;
+        let font = |size: f32, weight: i32, name: PCWSTR| unsafe {
+            CreateFontW(
+                -(size * scale).round() as i32,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                name,
+            )
+        };
+        // Chinese and Japanese take the face that Windows uses for them; the others Segoe UI.
+        let face = HSTRING::from(language.face());
+        let face = PCWSTR(face.as_ptr());
+        unsafe {
+            Look {
+                palette,
+                scale,
+                text: font(13.0, 400, face),
+                bold: font(14.0, 600, face),
+                icons: font(17.0, 400, w!("Segoe Fluent Icons")),
+                page: CreateSolidBrush(gdi(palette.page)),
+                field: CreateSolidBrush(gdi(palette.paper)),
+            }
+        }
+    }
+
+    pub fn px(&self, v: i32) -> i32 {
+        (v as f32 * self.scale).round() as i32
+    }
+
+    pub unsafe fn title_bar(&self, window: HWND) {
+        let dark = BOOL::from(self.palette.dark);
+        let _ = DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const BOOL as *const _,
+            size_of::<BOOL>() as u32,
+        );
+    }
+
+    /// The answer to WM_CTLCOLORSTATIC and WM_CTLCOLOREDIT.
+    pub unsafe fn color_of(&self, dc: HDC, soft: bool, field: bool) -> LRESULT {
+        let p = &self.palette;
+        SetTextColor(dc, gdi(if soft { p.soft } else { p.ink }));
+        SetBkColor(dc, gdi(if field { p.paper } else { p.page }));
+        LRESULT(if field { self.field.0 } else { self.page.0 } as isize)
+    }
+
+    pub unsafe fn width(&self, window: HWND, text: &str) -> i32 {
+        let dc = GetDC(Some(window));
+        let old = SelectObject(dc, self.text.into());
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &text.encode_utf16().collect::<Vec<_>>(), &mut size);
+        SelectObject(dc, old);
+        ReleaseDC(Some(window), dc);
+        size.cx
+    }
+
+    /// The width and height that the words take, as DrawText lays them out: on one line, or broken into lines no
+    /// wider than `wrap`. An & is taken as a key mark, as the controls take it.
+    #[cfg(test)]
+    pub unsafe fn measure(&self, bold: bool, text: &str, wrap: Option<i32>) -> (i32, i32) {
+        if text.is_empty() {
+            return (0, 0);
+        }
+        let dc = GetDC(None);
+        let old = SelectObject(dc, if bold { self.bold } else { self.text }.into());
+        let mut area = RECT { left: 0, top: 0, right: wrap.unwrap_or(10_000), bottom: 0 };
+        let mut words: Vec<u16> = text.encode_utf16().collect();
+        let flags = DT_CALCRECT | if wrap.is_some() { DT_WORDBREAK | DT_NOPREFIX } else { DT_SINGLELINE };
+        DrawTextW(dc, &mut words, &mut area, flags);
+        SelectObject(dc, old);
+        ReleaseDC(None, dc);
+        (area.right - area.left, area.bottom - area.top)
+    }
+
+    /// Draws a button, a tick box or a round choice. They stay real Windows controls, so the keyboard and screen
+    /// readers work with them as usual; only the paint is ours.
+    pub unsafe fn draw_button(&self, draw: &NMCUSTOMDRAW) -> LRESULT {
+        if draw.dwDrawStage != CDDS_PREPAINT {
+            return LRESULT(CDRF_DODEFAULT as isize);
+        }
+        let button = draw.hdr.hwndFrom;
+        let style = GetWindowLongW(button, GWL_STYLE);
+        let on = SendMessageW(button, BM_GETCHECK, None, None).0 == 1;
+        let mut words = [0u16; 128];
+        let length = GetWindowTextW(button, &mut words) as usize;
+        let state = draw.uItemState;
+        let (hot, down) = (state.contains(CDIS_HOT), state.contains(CDIS_SELECTED));
+        let off = state.contains(CDIS_DISABLED);
+        let p = &self.palette;
+        let (dc, mut area) = (draw.hdc, draw.rc);
+        let old = SelectObject(dc, self.text.into());
+        SetBkMode(dc, TRANSPARENT);
+        let kind = style & BS_TYPEMASK;
+        let round = kind == BS_AUTORADIOBUTTON;
+        if (round || kind == BS_AUTOCHECKBOX) && style & BS_PUSHLIKE == 0 {
+            FillRect(dc, &area, self.page);
+            SelectObject(dc, self.icons.into());
+            let mut place = RECT { right: area.left + self.px(20), ..area };
+            let mut icon = |glyph: &str, color: Rgb| {
+                SetTextColor(dc, gdi(color));
+                let mut glyph: Vec<u16> = glyph.encode_utf16().collect();
+                DrawTextW(dc, &mut glyph, &mut place, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+            };
+            let empty = if hot { p.ink } else { p.soft };
+            match (round, on) {
+                (true, true) => icon(RING_FULL, p.accent),
+                (true, false) => icon(RING, empty),
+                (false, true) => {
+                    icon(BOX_FULL, p.accent);
+                    icon(TICK, p.on_accent);
+                }
+                (false, false) => icon(BOX_EMPTY, empty),
+            }
+            SelectObject(dc, self.text.into());
+            SetTextColor(dc, gdi(if off { p.soft } else { p.ink }));
+            area.left += self.px(26);
+            DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+            area.left -= self.px(2);
+        } else {
+            let strong = on || kind == BS_DEFPUSHBUTTON;
+            let (face, ink) = if strong { (p.accent, p.on_accent) } else { (p.paper, if off { p.soft } else { p.ink }) };
+            let face = mix(face, ink, if down { 0.18 } else if hot { 0.08 } else { 0.0 });
+            FillRect(dc, &area, self.page);
+            let brush = CreateSolidBrush(gdi(face));
+            let pen = CreatePen(PS_SOLID, 1, gdi(if strong { face } else { p.edge }));
+            let (old_brush, old_pen) = (SelectObject(dc, brush.into()), SelectObject(dc, pen.into()));
+            let corner = self.px(6);
+            let _ = RoundRect(dc, area.left, area.top, area.right, area.bottom, corner, corner);
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
+            let _ = DeleteObject(brush.into());
+            let _ = DeleteObject(pen.into());
+            SetTextColor(dc, gdi(ink));
+            DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            let _ = InflateRect(&mut area, -self.px(3), -self.px(3));
+        }
+        if state.contains(CDIS_FOCUS) && state.contains(CDIS_SHOWKEYBOARDCUES) {
+            SetTextColor(dc, gdi(p.ink));
+            SetBkColor(dc, gdi(p.page));
+            let _ = DrawFocusRect(dc, &area);
+        }
+        SelectObject(dc, old);
+        LRESULT(CDRF_SKIPDEFAULT as isize)
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        unsafe {
+            for font in [self.text, self.bold, self.icons] {
+                let _ = DeleteObject(font.into());
+            }
+            for brush in [self.page, self.field] {
+                let _ = DeleteObject(brush.into());
+            }
+        }
+    }
+}
+
+pub unsafe fn register(class: PCWSTR, on_message: WNDPROC, cursor: PCWSTR) -> Option<HINSTANCE> {
+    let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+    let class = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_DBLCLKS,
+        lpfnWndProc: on_message,
+        hInstance: instance,
+        lpszClassName: class,
+        hCursor: LoadCursorW(None, cursor).unwrap_or_default(),
+        hIcon: LoadIconW(Some(instance), PCWSTR(1 as *const u16)).unwrap_or_default(),
+        ..Default::default()
+    };
+    (RegisterClassExW(&class) != 0).then_some(instance)
+}
+
+pub unsafe fn control(
+    parent: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: i32,
+    id: usize,
+    look: &Look,
+) -> windows::core::Result<HWND> {
+    let made = CreateWindowExW(
+        WS_EX_NOPARENTNOTIFY,
+        class,
+        &HSTRING::from(text),
+        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style as u32),
+        0,
+        0,
+        0,
+        0,
+        Some(parent),
+        Some(HMENU(id as *mut _)),
+        None,
+        None,
+    )?;
+    SendMessageW(made, WM_SETFONT, Some(WPARAM(look.text.0 as usize)), Some(LPARAM(1)));
+    Ok(made)
+}
+
+/// Brings a window of this program to the front if it is already open.
+pub unsafe fn bring_forward(class: PCWSTR) -> bool {
+    let Ok(open) = FindWindowW(class, None) else { return false };
+    if IsIconic(open).as_bool() {
+        let _ = ShowWindow(open, SW_RESTORE);
+    }
+    let _ = SetForegroundWindow(open);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_stay_readable_in_light_and_dark() {
+        for p in [Palette::LIGHT, Palette::DARK] {
+            for back in [p.page, p.paper] {
+                assert!(contrast(p.ink, back) > 7.0);
+                assert!(contrast(p.soft, back) > 4.5);
+            }
+            assert!(contrast(p.on_accent, p.accent) > 4.5, "{}", contrast(p.on_accent, p.accent));
+        }
+        assert_eq!(readable_on((0xff, 0xd0, 0x00)), (0x0b, 0x0b, 0x0b));
+        assert_eq!(readable_on((0x00, 0x40, 0x90)), (0xff, 0xff, 0xff));
+    }
+}

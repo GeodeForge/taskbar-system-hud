@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use windows::core::{s, w};
 use windows::Win32::Foundation::{FILETIME, HMODULE};
-use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -86,39 +86,51 @@ pub fn read_ram() -> Option<Memory> {
     Some(Memory { used: m.ullTotalPhys - m.ullAvailPhys, total: m.ullTotalPhys })
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct NetBytes {
-    pub rx: u64,
-    pub tx: u64,
-}
+/// Each connected adapter's byte counters, down and up, by the adapter's lasting id.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct NetBytes(pub Vec<(u64, u64, u64)>);
 
-pub fn read_net() -> Option<NetBytes> {
+/// Visits every network adapter that is real, not made by software, and connected.
+pub fn each_adapter(mut visit: impl FnMut(&MIB_IF_ROW2)) -> Option<()> {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     unsafe {
         if GetIfTable2(&mut table).is_err() || table.is_null() {
             return None;
         }
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-        let mut sum = NetBytes { rx: 0, tx: 0 };
         for r in rows {
             let flags = r.InterfaceAndOperStatusFlags._bitfield;
             let (hardware, filter) = (flags & 1 != 0, flags & 2 != 0);
             if hardware && !filter && r.OperStatus == IfOperStatusUp {
-                sum.rx += r.InOctets;
-                sum.tx += r.OutOctets;
+                visit(r);
             }
         }
         FreeMibTable(table as *const c_void);
-        Some(sum)
     }
+    Some(())
 }
 
-pub fn net_rate(prev: NetBytes, cur: NetBytes, seconds: f64) -> Option<(f64, f64)> {
+pub fn read_net() -> Option<NetBytes> {
+    let mut each = NetBytes::default();
+    each_adapter(|r| each.0.push((unsafe { r.InterfaceLuid.Value }, r.InOctets, r.OutOctets)))?;
+    Some(each)
+}
+
+/// Bytes a second from two readings. Only adapters connected at both count: one that has just come back (a cable
+/// pushed in, Wi-Fi after sleep) still holds the counts of its earlier life, so it starts from the second reading.
+pub fn net_rate(prev: &NetBytes, cur: &NetBytes, seconds: f64) -> Option<(f64, f64)> {
     if seconds <= 0.0 {
         return None;
     }
-    let rx = cur.rx.checked_sub(prev.rx)?;
-    let tx = cur.tx.checked_sub(prev.tx)?;
+    let (mut rx, mut tx) = (0u64, 0u64);
+    for (id, r, t) in &cur.0 {
+        if let Some((_, r0, t0)) = prev.0.iter().find(|p| p.0 == *id) {
+            if r >= r0 && t >= t0 {
+                rx += r - r0;
+                tx += t - t0;
+            }
+        }
+    }
     Some((rx as f64 / seconds, tx as f64 / seconds))
 }
 
@@ -129,6 +141,7 @@ type ByIndexFn = unsafe extern "C" fn(u32, *mut Device) -> i32;
 type UtilizationFn = unsafe extern "C" fn(Device, *mut Utilization) -> i32;
 type TemperatureFn = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
 type LimitFn = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
+type NameFn = unsafe extern "C" fn(Device, *mut u8, u32) -> i32;
 type MemoryFn = unsafe extern "C" fn(Device, *mut NvMemory) -> i32;
 
 #[repr(C)]
@@ -179,6 +192,13 @@ impl Gpu {
             Gpu::Other(c) => c.read(),
         }
     }
+
+    pub fn name(&self) -> Option<String> {
+        match self {
+            Gpu::Nvidia(n) => n.name.clone(),
+            Gpu::Other(c) => c.name(),
+        }
+    }
 }
 
 pub struct Nvidia {
@@ -187,6 +207,7 @@ pub struct Nvidia {
     memory: MemoryFn,
     temperature: Option<TemperatureFn>,
     limit: Option<f64>,
+    name: Option<String>,
 }
 
 impl Nvidia {
@@ -221,7 +242,13 @@ impl Nvidia {
                 (threshold(device, SLOWDOWN, &mut t) == 0).then_some(t as f64)
             });
             let limit = limit.and_then(crate::heat::sane_limit);
-            Some(Nvidia { device, utilization, memory, temperature, limit })
+            let name = GetProcAddress(lib, s!("nvmlDeviceGetName")).and_then(|f| {
+                let read = std::mem::transmute::<RawFn, NameFn>(f);
+                let mut text = [0u8; 96];
+                let read = read(device, text.as_mut_ptr(), text.len() as u32) == 0;
+                read.then(|| String::from_utf8_lossy(&text).trim_end_matches('\0').to_string())
+            });
+            Some(Nvidia { device, utilization, memory, temperature, limit, name })
         }
     }
 
@@ -256,6 +283,11 @@ pub fn fmt_rate(bytes_per_second: f64) -> String {
     format!("{v:.1} GB/s")
 }
 
+pub fn fmt_total(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+#[cfg(test)]
 pub fn fmt_gb(m: Memory) -> String {
     let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
     if m.total == 0 {
@@ -278,17 +310,28 @@ mod tests {
 
     #[test]
     fn a_counter_that_went_backwards_gives_no_rate() {
-        let a = NetBytes { rx: 1000, tx: 1000 };
-        assert_eq!(net_rate(a, NetBytes { rx: 3000, tx: 1500 }, 2.0), Some((1000.0, 250.0)));
-        assert_eq!(net_rate(a, NetBytes { rx: 10, tx: 1500 }, 1.0), None);
-        assert_eq!(net_rate(a, a, 0.0), None);
+        let a = NetBytes(vec![(1, 1000, 1000)]);
+        assert_eq!(net_rate(&a, &NetBytes(vec![(1, 3000, 1500)]), 2.0), Some((1000.0, 250.0)));
+        assert_eq!(net_rate(&a, &NetBytes(vec![(1, 10, 1500)]), 1.0), Some((0.0, 0.0)));
+        assert_eq!(net_rate(&a, &a, 0.0), None);
+    }
+
+    /// The same fault as on Linux: an adapter that comes back keeps its counters; its earlier
+    /// life must not be counted as one second's traffic.
+    #[test]
+    fn an_adapter_coming_back_is_not_counted_whole() {
+        let before = NetBytes(vec![(1, 1_000_000, 500_000)]);
+        let back = NetBytes(vec![(1, 1_100_000, 550_000), (2, 400_000_000_000, 90_000_000_000)]);
+        assert_eq!(net_rate(&before, &back, 1.0), Some((100_000.0, 50_000.0)));
+        let later = NetBytes(vec![(1, 1_200_000, 600_000), (2, 400_000_001_000, 90_000_000_500)]);
+        assert_eq!(net_rate(&back, &later, 1.0), Some((101_000.0, 50_500.0)));
     }
 
     #[test]
     #[ignore = "reads this machine; run with --ignored --nocapture"]
     fn live_readings() {
         let n = read_net().unwrap();
-        println!("net rx {} tx {}", n.rx, n.tx);
+        println!("net {:?}", n.0);
         println!("ram {}", fmt_gb(read_ram().unwrap()));
         match Gpu::open().and_then(|g| g.read()) {
             Some(g) => println!("gpu {}% {} MiB used {:?} C limit {:?}", g.load, g.memory.used >> 20, g.celsius, g.limit),

@@ -1,3 +1,4 @@
+use crate::lang::tr;
 use crate::own::Image;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -35,11 +36,11 @@ const EVERY: Duration = Duration::from_secs(2);
 const FRESH_MS: u64 = 10_000;
 const TRIES: usize = 6;
 
-const MOVED: &str = "The program file is no longer where it was when the meters started, so nothing was changed. \
-    Close the meters, open the program again and try once more.";
-const SHARED: &str = "Other people who use this computer could change the program where it is now, \
+const MOVED: &str = texts!("The program file is no longer where it was when the meters started, so nothing was changed. \
+    Close the meters, open the program again and try once more.");
+const SHARED: &str = texts!("Other people who use this computer could change the program where it is now, \
     so nothing was changed. This option needs a place that only you can change.\n\n\
-    Right-click the meters and choose \"Install and start with Windows\". Then try again.";
+    Right-click the meters and choose \"Install and start with Windows\". Then try again.");
 
 static STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
@@ -47,12 +48,12 @@ pub fn run_if_asked() -> bool {
     match std::env::args().nth(1).as_deref() {
         Some(ADD) => {
             if let Err(why) = add() {
-                say(why);
+                say(tr(why));
             }
         }
         Some(REMOVE) => {
             if !remove() {
-                say("The CPU temperature service could not be removed. Restart Windows and try again.");
+                say(tr("The CPU temperature service could not be removed. Restart Windows and try again."));
             }
         }
         Some(SERVE) => serve(),
@@ -107,8 +108,8 @@ pub fn remove_and_wait() -> bool {
 fn approved(add: bool, wait: bool) {
     // Held until Windows has started the approved copy, and started by the place it really has, not by the
     // name it was opened under: that is the file and the folders that were checked.
-    let Some(held) = Image::hold() else { return say(MOVED) };
-    let Some(path) = held.path().filter(|_| held.is_private()) else { return say(SHARED) };
+    let Some(held) = Image::hold() else { return say(tr(MOVED)) };
+    let Some(path) = held.path().filter(|_| held.is_private()) else { return say(tr(SHARED)) };
     let path = HSTRING::from(path.as_os_str());
     let what = HSTRING::from(if add { ADD } else { REMOVE });
     let mut start = SHELLEXECUTEINFOW {
@@ -303,9 +304,9 @@ fn wait_until(mut done: impl FnMut() -> bool) -> bool {
 
 fn add() -> Result<(), &'static str> {
     const NO_READING: &str =
-        "This computer's Intel service did not give a processor temperature, so nothing was added.";
-    const NOT_ADDED: &str = "The CPU temperature service could not be added. Nothing was kept.";
-    const SILENT: &str = "The CPU temperature service was added but gave no reading, so it was removed again.";
+        texts!("This computer's Intel service did not give a processor temperature, so nothing was added.");
+    const NOT_ADDED: &str = texts!("The CPU temperature service could not be added. Nothing was kept.");
+    const SILENT: &str = texts!("The CPU temperature service was added but gave no reading, so it was removed again.");
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -321,7 +322,7 @@ fn add() -> Result<(), &'static str> {
         return Err(NO_READING);
     }
     if !remove() {
-        return Err("An earlier CPU temperature service is still closing. Restart Windows and try again.");
+        return Err(texts!("An earlier CPU temperature service is still closing. Restart Windows and try again."));
     }
     if create().is_none() {
         remove();
