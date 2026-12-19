@@ -108,6 +108,15 @@ pub struct Now {
     /// Bytes a second, down and up.
     pub net: Option<(f64, f64)>,
     pub gpu: Option<super::gpu::GpuNow>,
+    /// How many processes are running: the numbered folders in /proc.
+    pub processes: Option<u32>,
+}
+
+/// The processes in a /proc folder: the folders named only with digits.
+pub fn processes_in(proc: &Path) -> Option<u32> {
+    let entries = std::fs::read_dir(proc).ok()?;
+    let count = entries.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))).count();
+    (count > 0).then_some(count as u32)
 }
 
 impl Sampler {
@@ -148,6 +157,7 @@ impl Sampler {
             now.ram = Some(used as f64 * 100.0 / total as f64);
             now.ram_bytes = Some((total, used));
         }
+        now.processes = processes_in(Path::new("/proc"));
         now.cpu_heat = self.sensor.as_deref().and_then(read_number).map(|m| m as f64 / 1000.0).filter(|c| (-40.0..150.0).contains(c));
         let moment = Instant::now();
         // The graphics processor is looked for at the start and once a minute while none is found or it has stopped.
@@ -184,6 +194,20 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process is a folder in /proc named only with digits; the others there are not.
+    #[test]
+    fn processes_are_the_numbered_folders() {
+        let root = std::env::temp_dir().join(format!("hud-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["1", "4021", "self", "sys", "12a"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        assert_eq!(processes_in(&root), Some(2));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(processes_in(&root), None);
+        assert!(processes_in(Path::new("/proc")).is_some_and(|n| n > 0));
+    }
 
     #[test]
     fn memory_in_use_is_what_is_not_available() {

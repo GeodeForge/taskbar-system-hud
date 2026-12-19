@@ -11,6 +11,10 @@ const KEEP: Name = name!("LogKeep");
 const KEEP_UNIT: Name = name!("LogKeepUnit");
 const ARCHIVE: Name = name!("LogArchive");
 const NAMES: Name = name!("LogNetworkNames");
+const ARCHIVE_YEARS: Name = name!("LogArchiveYears");
+
+/// How many years an archived day is kept, as Settings offers them; none means for good.
+pub const ARCHIVE_YEARS_OFFERED: [u32; 3] = [1, 2, 5];
 
 /// The most that a number box takes.
 pub const MOST: u32 = 999;
@@ -37,6 +41,8 @@ pub struct Choices {
     pub keep: u32,
     pub term: Term,
     pub archive: bool,
+    /// Archived days are deleted this many years after they were moved there; 0 keeps them for good.
+    pub archive_years: u32,
     pub names: bool,
     /// Somebody has saved how long logs are kept. Until then none is deleted, so that logs which outlived an
     /// uninstall are still there after the next install.
@@ -51,6 +57,7 @@ impl Choices {
         keep: 3,
         term: Term::Months,
         archive: false,
+        archive_years: 0,
         names: true,
         decided: false,
     };
@@ -66,6 +73,7 @@ impl Choices {
             keep: saved(KEEP).filter(|k| (1..=MOST).contains(k)).unwrap_or(first.keep),
             term: saved(KEEP_UNIT).and_then(|u| Term::ALL.get(u as usize).copied()).unwrap_or(first.term),
             archive: yes(ARCHIVE, first.archive),
+            archive_years: saved(ARCHIVE_YEARS).filter(|y| ARCHIVE_YEARS_OFFERED.contains(y)).unwrap_or(first.archive_years),
             names: yes(NAMES, first.names),
             decided: saved(KEEP).is_some_and(|k| (1..=MOST).contains(&k)) && saved(KEEP_UNIT).is_some_and(|u| u < 3),
         }
@@ -83,9 +91,15 @@ impl Choices {
             (KEEP, self.keep),
             (KEEP_UNIT, self.term as u32),
             (ARCHIVE, self.archive as u32),
+            (ARCHIVE_YEARS, self.archive_years),
             (NAMES, self.names as u32),
         ];
         values.into_iter().all(|(name, value)| save_number(name, value))
+    }
+
+    /// The first day whose archived log is still kept, when archived days are deleted after a time.
+    pub fn archive_kept_from(&self, today: i64) -> Option<i64> {
+        (self.archive && self.archive_years > 0).then(|| months_before(self.kept_from(today), self.archive_years as i64 * 12))
     }
 
     /// The first day whose log is still kept.

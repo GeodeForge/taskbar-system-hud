@@ -2,48 +2,94 @@ pub const CPU: usize = 0;
 pub const RAM: usize = 1;
 pub const GPU: usize = 2;
 pub const NET: usize = 3;
-/// This computer's four meters, then another computer's CPU, RAM, GPU and Net (see remote.rs).
-pub const NAMES: [&str; 8] = ["CPU", "RAM", "GPU", "Net", "CPU", "RAM", "GPU", "Net"];
 /// How many of the meters are this computer's own, the ones the menu turns on and off.
 pub const OWN: usize = 4;
+/// This computer's four meters, then each other computer's CPU, RAM, GPU and Net, four to a computer (see remote.rs).
+pub const METERS: usize = OWN + 4 * crate::pack::OTHERS;
+const _: () = assert!(METERS <= 128);
+const NAMES: [&str; 4] = ["CPU", "RAM", "GPU", "Net"];
+
+/// Which of CPU, RAM, GPU and Net a meter is.
+pub fn kind(m: usize) -> usize {
+    m % 4
+}
+
+/// Whose a meter is: 0 for this computer, k + 1 for other computer k.
+pub fn computer(m: usize) -> usize {
+    m / 4
+}
+
+pub fn name(m: usize) -> &'static str {
+    NAMES[kind(m)]
+}
 
 /// The text column of each meter with graphs: a name over a value, or for Net the two speeds.
-pub const TEXT: [i32; 8] = [34, 34, 34, 60, 34, 34, 34, 60];
+pub fn text_of(m: usize) -> i32 {
+    if kind(m) == NET {
+        60
+    } else {
+        34
+    }
+}
 /// The text column of a meter that also shows a temperature after its name.
 pub const WARM_TEXT: i32 = 62;
 /// Each meter in the short form, without graphs.
-pub const COMPACT: [i32; 8] = [34, 34, 34, 60, 34, 34, 34, 60];
+pub fn compact_of(m: usize) -> i32 {
+    text_of(m)
+}
 pub const GRAPH_GAP: i32 = 4;
 pub const GAP: i32 = 12;
-/// The room before another computer's meters, which holds the line that sets them apart.
+/// The room before each other computer's meters, which holds the line that sets them apart.
 pub const GROUP_GAP: i32 = 16;
 pub const MARGIN: i32 = 8;
+/// With other computers on the taskbar, each computer's meters sit on a tile of their own with its name first, so
+/// they are told apart at a glance. The room inside a tile's edge, the room between tiles, the name's column and the
+/// room after it.
+pub const TILE_PAD: i32 = 6;
+pub const TILE_GAP: i32 = 6;
+pub const LABEL: i32 = 64;
+pub const LABEL_GAP: i32 = 8;
 pub const GRAPH_MOST: i32 = 28;
 const GRAPH_LEAST: i32 = 16;
+/// Graphs widen and narrow in steps this wide, so a few pixels' change on the taskbar (the clock, a badge) does not
+/// move the meters.
+const GRAPH_STEP: i32 = 4;
+/// Room kept free beside graphs that stretch to fit: about one taskbar button. The meters look at the taskbar every
+/// two seconds; without it, a button that opens in between sits under them until the next look, and they shrink and
+/// move each time one opens or closes.
+pub const RESERVE: i32 = 48;
 const FULL_HEIGHT: i32 = 36;
+/// A taskbar at least this tall at 100% (the standard one is 48) puts a temperature on a line of its own, between the
+/// name and the value, so the meter is no wider than one without; a shorter one puts it after the name.
+const TALL_HEIGHT: i32 = 46;
+
+pub fn tall(height: i32) -> bool {
+    height >= TALL_HEIGHT
+}
 const COMPACT_HEIGHT: i32 = 30;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Modules(pub u8);
+/// One bit for each meter: this computer's four, then four for each of sixteen other computers.
+pub struct Modules(pub u128);
 
 impl Modules {
     pub const ALL: Modules = Modules(0b1111);
 
     pub fn from_saved(saved: Option<u32>) -> Modules {
-        match saved.map(|s| s as u8 & Modules::ALL.0) {
+        match saved.map(|s| s as u128 & Modules::ALL.0) {
             Some(bits) if bits != 0 => Modules(bits),
             _ => Modules::ALL,
         }
     }
     pub fn has(self, module: usize) -> bool {
-        module < 8 && self.0 & (1 << module) != 0
+        module < METERS && self.0 & (1 << module) != 0
     }
     pub fn toggled(self, module: usize) -> Option<Modules> {
         let next = self.0 ^ (1 << module);
         (next != 0).then_some(Modules(next))
     }
     pub fn shown(self) -> impl Iterator<Item = usize> {
-        (0..NAMES.len()).filter(move |m| self.has(*m))
+        (0..METERS).filter(move |m| self.has(*m))
     }
 }
 
@@ -58,24 +104,40 @@ impl Default for Modules {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Want {
     pub modules: Modules,
-    pub warm: u8,
+    pub warm: u128,
     pub graphs: bool,
+    /// The taskbar is tall enough for three lines (see tall).
+    pub tall: bool,
+    /// The meters of the other computers marked "small" in Settings: the first to lose their graphs.
+    pub small: u128,
+    /// The meters drawn in the short form though others have graphs, as `place` found room.
+    pub short: u128,
+    /// Each computer on a named tile, when another computer's meters are shown beside this one's (see TILE_PAD).
+    pub named: bool,
 }
 
 impl Want {
     #[cfg(test)]
     pub fn of(modules: Modules) -> Want {
-        Want { modules, warm: 0, graphs: true }
+        Want { modules, warm: 0, graphs: true, tall: false, small: 0, short: 0, named: false }
     }
     fn with(self, modules: Modules) -> Want {
         Want { modules, ..self }
     }
     fn text(self, m: usize) -> i32 {
-        if self.warm & (1 << m) != 0 {
+        if self.warm & (1 << m) != 0 && !self.tall {
             WARM_TEXT
         } else {
-            TEXT[m]
+            text_of(m)
         }
+    }
+    /// Whether the meters are drawn on named tiles: asked for, and another computer's meters are among them.
+    pub fn tiled(self) -> bool {
+        self.named && self.modules.0 >> OWN != 0
+    }
+    /// Whether a meter has its graph in the layout given.
+    pub fn graph_of(self, layout: Layout, m: usize) -> bool {
+        matches!(layout, Layout::Full(_)) && self.short & (1 << m) == 0
     }
 }
 
@@ -91,23 +153,74 @@ pub struct Gap {
     pub from: i32,
     pub to: i32,
     pub beside_tray: bool,
+    /// The free room ends where the Start button begins, as on a taskbar with its icons in the centre.
+    pub before_start: bool,
 }
 
+/// Where on the taskbar the meters go, chosen in Settings. Left is the room with the most graphs, the leftmost among
+/// equals, as before the choice existed; centre ends at the Start button; right ends at the clock and the icons
+/// beside it. Where the chosen place has no room, the meters go where left would put them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Spot {
+    #[default]
+    Left,
+    Centre,
+    Right,
+}
+
+impl Spot {
+    pub const ALL: [(Spot, &'static str); 3] =
+        [(Spot::Left, texts!("taskbar left")), (Spot::Centre, texts!("taskbar center")), (Spot::Right, texts!("taskbar right"))];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Spot::Left => "left",
+            Spot::Centre => "centre",
+            Spot::Right => "right",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Spot {
+        match word.trim() {
+            "centre" => Spot::Centre,
+            "right" => Spot::Right,
+            _ => Spot::Left,
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn gaps(taken: &[(i32, i32)], tray: i32) -> Vec<Gap> {
+    gaps_with_start(taken, tray, None)
+}
+
+/// The free room on the taskbar between what is on it, up to the tray. `start` is where the Start button begins.
+pub fn gaps_with_start(taken: &[(i32, i32)], tray: i32, start: Option<i32>) -> Vec<Gap> {
     let mut taken: Vec<_> = taken.iter().copied().filter(|t| t.0 < tray && t.1 > t.0).collect();
     taken.sort_unstable();
     let mut found = Vec::new();
     let mut free_from = 0;
     for (from, to) in taken {
         if from > free_from {
-            found.push(Gap { from: free_from, to: from, beside_tray: false });
+            found.push(Gap { from: free_from, to: from, beside_tray: false, before_start: start == Some(from) });
         }
         free_from = free_from.max(to);
     }
     if tray > free_from {
-        found.push(Gap { from: free_from, to: tray, beside_tray: true });
+        found.push(Gap { from: free_from, to: tray, beside_tray: true, before_start: false });
     }
     found
+}
+
+/// Whether something found on the taskbar takes room there. The meters' own window and hover notes do not: counting
+/// them made the meters move away from their own note each time the mouse rested on them, and back once it had gone.
+/// Nor does anything that is not on the bar itself, such as a note or menu that opens above it, or anything as wide as
+/// most of the bar. Rectangles are left, top, right, bottom, on the screen.
+pub fn blocks(item: (i32, i32, i32, i32), bar: (i32, i32, i32, i32), mine: bool) -> bool {
+    let wide = bar.2 - bar.0;
+    let (from, to) = (item.0 - bar.0, item.2 - bar.0);
+    let on_bar = item.1 < bar.3 && item.3 > bar.1;
+    !mine && on_bar && to > from && to - from <= wide * 9 / 10
 }
 
 /// Where one meter sits, in pixels at 100% from the left edge of the meters: its text and its graph.
@@ -121,6 +234,8 @@ pub struct Cell {
     pub graph_width: i32,
     /// Where the line before another computer's meters goes, for the first of them.
     pub divider: Option<i32>,
+    /// Where the tile of this meter's computer starts, for the first of its meters, when the meters are tiled.
+    pub tile: Option<i32>,
 }
 
 /// Every shown meter's place. The painter, the hover notes and the width all come from here.
@@ -128,10 +243,18 @@ pub fn cells(layout: Layout, want: Want) -> Vec<Cell> {
     let mut found = Vec::new();
     let mut x = MARGIN;
     let mut before: Option<usize> = None;
+    let tiled = want.tiled();
     for m in want.modules.shown() {
         let mut divider = None;
-        if let Some(b) = before {
-            if b < OWN && m >= OWN {
+        let mut tile = None;
+        if tiled && before.is_none_or(|b| computer(b) != computer(m)) {
+            if before.is_some() {
+                x += TILE_PAD + TILE_GAP;
+            }
+            tile = Some(x);
+            x += TILE_PAD + LABEL + LABEL_GAP;
+        } else if let Some(b) = before {
+            if computer(b) != computer(m) {
                 divider = Some(x + GROUP_GAP / 2);
                 x += GROUP_GAP;
             } else {
@@ -139,11 +262,11 @@ pub fn cells(layout: Layout, want: Want) -> Vec<Cell> {
             }
         }
         let cell = match layout {
-            Layout::Full(graph) => {
+            Layout::Full(graph) if want.graph_of(layout, m) => {
                 let text_width = want.text(m);
-                Cell { meter: m, text: x, text_width, graph: x + text_width + GRAPH_GAP, graph_width: graph, divider }
+                Cell { meter: m, text: x, text_width, graph: x + text_width + GRAPH_GAP, graph_width: graph, divider, tile }
             }
-            _ => Cell { meter: m, text: x, text_width: COMPACT[m], graph: x + COMPACT[m], graph_width: 0, divider },
+            _ => Cell { meter: m, text: x, text_width: compact_of(m), graph: x + compact_of(m), graph_width: 0, divider, tile },
         };
         x = cell.graph + cell.graph_width;
         found.push(cell);
@@ -156,55 +279,251 @@ pub fn width(layout: Layout, want: Want) -> i32 {
     if layout == Layout::Hidden {
         return 0;
     }
-    cells(layout, want).last().map_or(0, |c| c.graph + c.graph_width) + MARGIN
+    let pad = if want.tiled() { TILE_PAD } else { 0 };
+    cells(layout, want).last().map_or(0, |c| c.graph + c.graph_width + pad) + MARGIN
 }
 
-fn choose(room: i32, height: i32, want: Want) -> Layout {
-    let count = want.modules.shown().count() as i32;
-    let graph = (room - width(Layout::Full(0), want)) / count.max(1);
-    if want.graphs && graph >= GRAPH_LEAST && height >= FULL_HEIGHT {
-        Layout::Full(graph.min(GRAPH_MOST))
-    } else if room >= width(Layout::Compact, want) && height >= COMPACT_HEIGHT {
-        Layout::Compact
+/// Each computer's tile when the meters are tiled: whose it is (0 for this computer, k + 1 for other computer k) and
+/// its left and right edges, in pixels at 100%.
+pub fn tiles(layout: Layout, want: Want) -> Vec<(usize, i32, i32)> {
+    if !want.tiled() || layout == Layout::Hidden {
+        return Vec::new();
+    }
+    let mut found: Vec<(usize, i32, i32)> = Vec::new();
+    for c in cells(layout, want) {
+        if let Some(from) = c.tile {
+            found.push((computer(c.meter), from, from));
+        }
+        if let Some(last) = found.last_mut() {
+            last.2 = c.graph + c.graph_width + TILE_PAD;
+        }
+    }
+    found
+}
+
+/// The layout that fits the room, and which meters take the short form in it. The computers marked "small" never have
+/// graphs. When graphs do not all fit, this computer's own
+/// meters lose theirs next, then the rest.
+fn choose(room: i32, height: i32, want: Want) -> (Layout, u128, usize) {
+    let shown = want.modules.0;
+    let small = want.small & shown;
+    let own = shown & Modules::ALL.0;
+    if want.graphs && height >= FULL_HEIGHT {
+        let mut tried = Vec::new();
+        for short in [small, small | own] {
+            if tried.contains(&short) {
+                continue;
+            }
+            tried.push(short);
+            let w = Want { short, ..want };
+            let count = (shown & !short).count_ones() as i32;
+            if count == 0 {
+                break;
+            }
+            let graph = (room - RESERVE - width(Layout::Full(0), w)) / count;
+            let graph = graph - graph.rem_euclid(GRAPH_STEP);
+            if graph >= GRAPH_LEAST {
+                return (Layout::Full(graph.min(GRAPH_MOST)), short, tried.len() - 1);
+            }
+        }
+    }
+    let plain = Want { short: 0, ..want };
+    if room >= width(Layout::Compact, plain) && height >= COMPACT_HEIGHT {
+        (Layout::Compact, 0, 3)
     } else {
-        Layout::Hidden
+        (Layout::Hidden, 0, 4)
     }
 }
 
-pub fn place(gaps: &[Gap], height: i32, want: Want) -> (i32, Layout) {
-    let options: Vec<_> = gaps.iter().map(|g| (g, choose(g.to - g.from, height, want))).collect();
-    let best = options
-        .iter()
-        .find(|o| matches!(o.1, Layout::Full(_)))
-        .or_else(|| options.iter().find(|o| o.1 == Layout::Compact));
+/// Where the meters go, how, and which of them are short. The gap with the most graphs wins; among equals, the first.
+pub fn place(gaps: &[Gap], height: i32, want: Want) -> (i32, Layout, u128) {
+    let best = gaps.iter().map(|g| (g, choose(g.to - g.from, height, want))).filter(|o| o.1 .2 < 4).min_by_key(|o| o.1 .2);
     match best {
-        Some((gap, layout)) if gap.beside_tray => (gap.to - width(*layout, want), *layout),
-        Some((gap, layout)) => (gap.from, *layout),
-        None => (0, Layout::Hidden),
+        Some((gap, (layout, short, _))) => {
+            let x = if gap.beside_tray { gap.to - width(layout, Want { short, ..want }) } else { gap.from };
+            (x, layout, short)
+        }
+        None => (0, Layout::Hidden, 0),
     }
 }
 
-/// Places the meters asked for, and if they fit nowhere, this computer's own without another computer's, so that saving
-/// an address never hides the whole bar. Gives the meters that are shown.
-pub fn place_some(gaps: &[Gap], height: i32, want: Want) -> (i32, Layout, Modules) {
-    let (x, layout) = place(gaps, height, want);
-    let own = Modules(want.modules.0 & Modules::ALL.0);
-    if layout == Layout::Hidden && own != want.modules && own.0 != 0 {
-        let (x, layout) = place(gaps, height, want.with(own));
-        return (x, layout, own);
+/// Places the meters asked for. If they fit nowhere, they are tried without their named tiles, then the computers
+/// marked "small" are left off, then the others one at a time from the last listed, so that saving addresses never
+/// hides the whole bar; those left off are still in the panel. A computer is never left off for the sake of its tile
+/// (review033 F2). Gives the meters as they are shown.
+#[cfg(test)]
+pub fn place_some(gaps: &[Gap], height: i32, want: Want) -> (i32, Layout, Want) {
+    place_some_at(gaps, height, want, Spot::Left)
+}
+
+/// Places the meters at the chosen spot if they fit there, else where `place` puts them.
+pub fn place_at(gaps: &[Gap], height: i32, want: Want, spot: Spot) -> (i32, Layout, u128) {
+    let chosen = match spot {
+        Spot::Left => None,
+        Spot::Centre => gaps.iter().find(|g| g.before_start),
+        Spot::Right => gaps.iter().find(|g| g.beside_tray),
+    };
+    if let Some(gap) = chosen {
+        let (layout, short, rank) = choose(gap.to - gap.from, height, want);
+        if rank < 4 {
+            return (gap.to - width(layout, Want { short, ..want }), layout, short);
+        }
     }
-    (x, layout, want.modules)
+    place(gaps, height, want)
+}
+
+/// As place_some, at the chosen spot.
+pub fn place_some_at(gaps: &[Gap], height: i32, want: Want, spot: Spot) -> (i32, Layout, Want) {
+    let all = want.modules.0;
+    let own = all & Modules::ALL.0;
+    // This computer's meters stay when "small" ones are left off (review034 F1): only other computers make room.
+    let big = all & (!want.small | own);
+    let theirs = |k: usize| big & (0b1111 << (OWN + 4 * k));
+    let listed: Vec<usize> = (0..crate::pack::OTHERS).filter(|k| theirs(*k) != 0).collect();
+    let mut sets = vec![all, big];
+    for keep in (0..listed.len()).rev() {
+        sets.push(own | listed[..keep].iter().fold(0, |bits, k| bits | theirs(*k)));
+    }
+    let mut tries: Vec<(u128, bool)> = Vec::new();
+    for modules in sets {
+        for named in [want.named, false] {
+            if modules != 0 && !tries.contains(&(modules, named)) {
+                tries.push((modules, named));
+            }
+        }
+    }
+    for (modules, named) in tries {
+        let w = Want { named, ..want.with(Modules(modules)) };
+        let (x, layout, short) = place_at(gaps, height, w, spot);
+        if layout != Layout::Hidden {
+            return (x, layout, Want { short, ..w });
+        }
+    }
+    (0, Layout::Hidden, Want { short: 0, ..want })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// review034 F1: this computer marked "small" never leaves the taskbar while other computers stay on it.
+    #[test]
+    fn f1_this_computer_small_stays_on_the_taskbar() {
+        let others = crate::remote::bits(0) | crate::remote::bits(1);
+        for room in (100..2000).step_by(2) {
+            let free = gaps(&[(0, 410)], 410 + room);
+            let want = Want { modules: Modules(0b1111 | others), warm: 0, graphs: true, tall: true, small: 0b1111, short: 0, named: true };
+            let (_, layout, shown) = place_some(&free, 48, want);
+            if layout != Layout::Hidden {
+                assert_ne!(shown.modules.0 & 0b1111, 0, "room {room}: others shown, this computer left off");
+            }
+        }
+    }
+
+    /// review034 F14: "small" means without graphs, even with room to spare.
+    #[test]
+    fn f14_small_never_has_graphs() {
+        let free = gaps(&[(0, 410)], 410 + 1200);
+        let want = Want { modules: Modules(0b1111), warm: 0, graphs: true, tall: true, small: 0b1111, short: 0, named: true };
+        let (_, layout, shown) = place_some(&free, 48, want);
+        assert!(layout == Layout::Compact || shown.short & 0b1111 == 0b1111, "{layout:?} {:#b}", shown.short);
+        let mixed = Want { modules: Modules(0b1111 | crate::remote::bits(0)), small: crate::remote::bits(0), ..want };
+        let (_, layout, shown) = place_some(&free, 48, mixed);
+        assert!(matches!(layout, Layout::Full(_)));
+        assert_eq!(shown.short, crate::remote::bits(0) & shown.modules.0);
+    }
+
+    /// The meters at the taskbar's left, in the centre just before Start, or at the right just
+    /// before the clock; where the chosen place has no room, where they would go anyway.
+    #[test]
+    fn the_meters_go_where_settings_say() {
+        let four = Want::of(Modules::ALL);
+        // Icons in the centre: Start at 735, the tray at 1650.
+        let centred = gaps_with_start(&[(735, 1185)], 1650, Some(735));
+        let (x, layout, _) = place_some_at(&centred, 48, four, Spot::Left);
+        assert_eq!(x, 0);
+        let w = width(layout, four);
+        assert_eq!(place_some_at(&centred, 48, four, Spot::Centre).0 + w, 735);
+        assert_eq!(place_some_at(&centred, 48, four, Spot::Right).0 + w, 1650);
+        // Icons on the left: nothing before Start, so centre goes where left would.
+        let left = gaps_with_start(&[(0, 450)], 1650, Some(0));
+        assert_eq!(place_some_at(&left, 48, four, Spot::Centre).0, place_some_at(&left, 48, four, Spot::Left).0);
+        // No room by the clock: right goes where left would.
+        let full = gaps_with_start(&[(735, 1640)], 1650, Some(735));
+        assert_eq!(place_some_at(&full, 48, four, Spot::Right).0, 0);
+        assert_eq!(Spot::from_word(Spot::Centre.word()), Spot::Centre);
+        assert_eq!(Spot::from_word(""), Spot::Left);
+    }
+
+    /// With sixteen computers on the taskbar, those that do not fit are left off one at a time from the last listed,
+    /// so the room keeps as many as it can hold, in the order they are listed, and this computer's own always.
+    #[test]
+    fn sixteen_computers_give_way_one_at_a_time() {
+        let all = (0..crate::pack::OTHERS).fold(0b1111u128, |m, k| m | crate::remote::bits(k));
+        let mut counts = Vec::new();
+        for room in [300, 700, 1000, 1400, 2000, 4000, 9000] {
+            let free = gaps(&[(0, 410)], 410 + room);
+            let want = Want { modules: Modules(all), warm: 0, graphs: true, tall: true, small: 0, short: 0, named: true };
+            let (_, layout, shown) = place_some(&free, 48, want);
+            assert_ne!(layout, Layout::Hidden, "room {room}");
+            assert_eq!(shown.modules.0 & 0b1111, 0b1111);
+            let listed: Vec<bool> = (0..crate::pack::OTHERS).map(|k| shown.modules.0 & crate::remote::bits(k) != 0).collect();
+            // Only a run from the first: never a later computer without an earlier one.
+            assert!(listed.windows(2).all(|w| w[0] || !w[1]), "room {room}: {listed:?}");
+            counts.push(listed.iter().filter(|s| **s).count());
+        }
+        assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{counts:?}");
+        assert!(counts[0] < 2 && *counts.last().unwrap() > 4, "{counts:?}");
+    }
+
+    /// review033 F2: a computer is never left off for the sake of its tile. Where the tiled meters do not fit, the same
+    /// computers are shown untiled, as before the tiles.
+    #[test]
+    fn f2_a_computer_is_not_left_off_for_its_tile() {
+        let modules = Modules(0b1111 | crate::remote::bits(0) | crate::remote::gpu_bit(0));
+        let warm = 1 << CPU | 1 << GPU | 1 << 4 | 1 << 6;
+        for room in 300..900 {
+            let free = gaps(&[(0, 410)], 410 + room);
+            let want = Want { modules, warm, graphs: true, tall: true, small: 0, short: 0, named: true };
+            let (_, tiled_layout, tiled) = place_some(&free, 48, want);
+            let (_, plain_layout, plain) = place_some(&free, 48, Want { named: false, ..want });
+            let shows = |w: Want, l: Layout| l != Layout::Hidden && w.modules.0 & crate::remote::bits(0) != 0;
+            assert!(!shows(plain, plain_layout) || shows(tiled, tiled_layout), "room {room}");
+        }
+    }
+
+    /// Several computers on the taskbar are told apart. Each computer's meters sit inside its own
+    /// tile, after its name; tiles do not touch; this computer alone has no tile and the same width as before.
+    #[test]
+    fn each_computer_sits_on_its_own_named_tile() {
+        let three = Modules(0b1111 | crate::remote::bits(0) | crate::remote::bits(1));
+        for layout in [Layout::Full(28), Layout::Compact] {
+            let want = Want { named: true, ..Want::of(three) };
+            let t = tiles(layout, want);
+            assert_eq!(t.iter().map(|t| t.0).collect::<Vec<_>>(), [0, 1, 2]);
+            for pair in t.windows(2) {
+                assert_eq!(pair[1].1 - pair[0].2, TILE_GAP, "{t:?}");
+            }
+            for c in cells(layout, want) {
+                let (_, from, to) = t.iter().find(|t| t.0 == computer(c.meter)).copied().unwrap();
+                assert!(c.text >= from + TILE_PAD + LABEL + LABEL_GAP && c.graph + c.graph_width + TILE_PAD <= to, "{c:?} in {from}..{to}");
+                assert_eq!(c.divider, None);
+            }
+            assert_eq!(width(layout, want), t.last().unwrap().2 + MARGIN);
+            let plain = Want { named: false, ..Want::of(three) };
+            assert!(tiles(layout, plain).is_empty() && cells(layout, plain).iter().filter(|c| c.divider.is_some()).count() == 2);
+            let alone = Want { named: true, ..Want::of(Modules::ALL) };
+            assert!(tiles(layout, alone).is_empty());
+            assert_eq!(width(layout, alone), width(layout, Want::of(Modules::ALL)));
+        }
+    }
+
     const APPS: (i32, i32) = (627, 1293);
     const TRAY: i32 = 1610;
 
     fn at(taken: &[(i32, i32)], modules: Modules) -> (i32, Layout) {
-        place(&gaps(taken, TRAY), 48, Want::of(modules))
+        let (x, layout, _) = place(&gaps(taken, TRAY), 48, Want::of(modules));
+        (x, layout)
     }
 
     const SEVEN: Modules = Modules(0b1011_1111);
@@ -213,8 +532,8 @@ mod tests {
     #[test]
     fn the_slim_layout_is_as_wide_as_designed() {
         let warm = 1 << CPU | 1 << GPU | 1 << 4;
-        let four = Want { modules: Modules::ALL, warm, graphs: true };
-        let seven = Want { modules: SEVEN, warm, graphs: true };
+        let four = Want { warm, ..Want::of(Modules::ALL) };
+        let seven = Want { warm, ..Want::of(SEVEN) };
         assert_eq!(width(Layout::Full(GRAPH_MOST), four), 398);
         assert_eq!(width(Layout::Full(GRAPH_MOST), seven), 690);
         assert_eq!(width(Layout::Compact, four), 214);
@@ -227,16 +546,31 @@ mod tests {
         // With graphs turned off, the short form is used even where graphs would fit.
         let plain = Want { graphs: false, ..four };
         assert_eq!(place(&gaps(&[APPS], TRAY), 48, plain).1, Layout::Compact);
+        // On a standard taskbar the temperature has a line of its own, so the meters are as wide as without one.
+        let tall = Want { tall: true, ..four };
+        assert!(tall.tall == super::tall(48) && !super::tall(40));
+        assert_eq!(width(Layout::Full(GRAPH_MOST), tall), width(Layout::Full(GRAPH_MOST), Want::of(Modules::ALL)));
         // A 40-pixel taskbar keeps its graphs now (the old layout needed 42).
         assert!(matches!(place(&gaps(&[APPS], TRAY), 40, four).1, Layout::Full(_)));
+    }
+
+    /// The meters' own hover note, or one above the bar, takes no room; app buttons still do.
+    #[test]
+    fn the_meters_own_note_and_anything_above_the_bar_take_no_room() {
+        let bar = (0, 1032, 1920, 1080);
+        assert!(blocks((363, 1032, 407, 1080), bar, false));
+        assert!(!blocks((1000, 1040, 1200, 1070), bar, true));
+        assert!(!blocks((1000, 990, 1200, 1028), bar, false));
+        assert!(!blocks((0, 1032, 1900, 1080), bar, false));
+        assert!(!blocks((500, 1032, 500, 1080), bar, false));
     }
 
     #[test]
     fn graphs_shrink_before_they_go() {
         let four = Want::of(Modules::ALL);
-        let tight = width(Layout::Full(20), four);
+        let tight = width(Layout::Full(20), four) + RESERVE;
         assert_eq!(place(&gaps(&[], tight), 48, four).1, Layout::Full(20));
-        let too_tight = width(Layout::Full(15), four);
+        let too_tight = width(Layout::Full(15), four) + RESERVE;
         assert_eq!(place(&gaps(&[], too_tight), 48, four).1, Layout::Compact);
     }
 
@@ -248,10 +582,10 @@ mod tests {
         let seven = Want::of(SEVEN);
         assert_eq!(place(&free, 48, seven).1, Layout::Hidden);
         let (_, layout, shown) = place_some(&free, 48, seven);
-        assert_eq!((layout, shown), (Layout::Compact, Modules::ALL));
+        assert_eq!((layout, shown.modules), (Layout::Compact, Modules::ALL));
         // Where the seven fit, they are all shown, and on a 1920-pixel taskbar now with their graphs.
         let wide = gaps(&[(0, 150), (735, 1185)], 1650);
-        assert_eq!(place_some(&wide, 48, seven).2, SEVEN);
+        assert_eq!(place_some(&wide, 48, seven).2.modules, SEVEN);
         assert!(matches!(place_some(&wide, 48, seven).1, Layout::Full(_)));
         // Nothing fits at all: hidden, as before.
         assert_eq!(place_some(&gaps(&[], 100), 48, seven).1, Layout::Hidden);
@@ -292,7 +626,7 @@ mod tests {
                 for widgets in [0, 48, 150, 260] {
                     let taken = [(0, widgets), (start.max(widgets), (start + 500).min(1600))];
                     for height in [28, 32, 40, 48] {
-                        let (x, layout) = place(&gaps(&taken, TRAY), height, modules);
+                        let (x, layout, _) = place(&gaps(&taken, TRAY), height, modules);
                         let end = x + width(layout, modules);
                         if layout != Layout::Hidden {
                             assert!(x >= 0 && end <= TRAY);
@@ -301,6 +635,26 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Left-aligned icons with another computer's meters, where the graphs stretch to fit: a button that opens before
+    /// the next look lands in the room kept free, and the clock's few pixels do not move the meters.
+    #[test]
+    fn stretched_graphs_leave_room_for_a_new_button_and_hold_still() {
+        let eight = Want::of(Modules(0xff));
+        for apps_end in (300..900).step_by(3) {
+            let before = [(0, 45), (48, apps_end)];
+            let (x, layout, _) = place(&gaps(&before, TRAY), 48, eight);
+            if layout == Layout::Hidden {
+                continue;
+            }
+            // One more button, 44 pixels, opens at the end of the apps.
+            assert!(apps_end + 44 <= x, "apps end {apps_end}: a new button would cover the meters at {x}");
+            // The clock grows or shrinks by up to three pixels: the meters stay exactly where they are, unless that
+            // crosses a step.
+            let moved = (1..=3).filter(|d| place(&gaps(&before, TRAY - d), 48, eight).1 != layout).count();
+            assert!(moved <= 1, "apps end {apps_end}");
         }
     }
 
@@ -319,5 +673,58 @@ mod tests {
         assert_eq!(Modules::from_saved(Some(0)), Modules::ALL);
         assert_eq!(Modules::from_saved(None), Modules::ALL);
         assert_eq!(Modules::from_saved(Some(0b0101)), Modules(0b0101));
+    }
+
+    /// Four other computers: when graphs do not all fit, those marked "small" go short first, then this computer's
+    /// own meters, then those marked "graphs"; when even the short form does not fit, the small ones are left off,
+    /// then every other computer.
+    #[test]
+    fn small_computers_go_short_first_then_this_ones_then_the_rest() {
+        use crate::remote::bits;
+        let all = Modules(0b1111 | bits(0) | bits(1) | bits(2));
+        let small = bits(1) | bits(2);
+        let want = Want { small, ..Want::of(all) };
+        let fit = |room: i32| place_some(&gaps(&[], room), 48, want);
+        // With all the room there is, the small ones still have no graphs (review034 F14), nobody else goes short.
+        let full = width(Layout::Full(GRAPH_MOST), want) + RESERVE;
+        let (_, layout, w) = fit(full);
+        assert_eq!((layout, w.short), (Layout::Full(GRAPH_MOST), small));
+        let less = width(Layout::Full(GRAPH_MOST), Want { short: small, ..want }) + RESERVE;
+        let (_, layout, w) = fit(less);
+        assert_eq!((layout, w.short), (Layout::Full(GRAPH_MOST), small));
+        let c = cells(layout, w);
+        assert!(c.iter().all(|c| (c.graph_width == 0) == (small & 1 << c.meter != 0)));
+        // Less again: this computer's go short too, and only the computer marked "graphs" keeps them.
+        let least = width(Layout::Full(GRAPH_LEAST), Want { short: small | 0b1111, ..want }) + RESERVE;
+        let (_, layout, w) = fit(least);
+        assert_eq!((layout, w.short), (Layout::Full(GRAPH_LEAST), small | 0b1111));
+        // Then all short, then without the small ones, then this computer's alone.
+        assert_eq!(fit(width(Layout::Compact, want)).1, Layout::Compact);
+        let (_, layout, w) = fit(width(Layout::Compact, want) - 1);
+        assert!(layout != Layout::Hidden && w.modules == Modules(all.0 & !small), "{layout:?} {w:?}");
+        let own_only = width(Layout::Compact, Want::of(Modules::ALL));
+        assert_eq!(fit(own_only).2.modules, Modules::ALL);
+        // Each computer's meters are set apart by a line.
+        let c = cells(Layout::Compact, want);
+        assert_eq!(c.iter().filter(|c| c.divider.is_some()).count(), 3);
+    }
+
+    /// Twenty meters never cover anything either, whatever is short.
+    #[test]
+    fn many_computers_never_cover_anything() {
+        use crate::remote::bits;
+        let all = Modules(0b1111 | bits(0) | bits(1) | bits(2) | bits(3));
+        for small in [0, bits(1), bits(0) | bits(3)] {
+            let want = Want { small, ..Want::of(all) };
+            for start in (0..1600).step_by(37) {
+                let taken = [(0, 48), (start.max(48), (start + 400).min(1600))];
+                let (x, layout, w) = place_some(&gaps(&taken, TRAY), 48, want);
+                if layout != Layout::Hidden {
+                    let end = x + width(layout, w);
+                    assert!(x >= 0 && end <= TRAY);
+                    assert!(taken.iter().all(|t| t.1 <= t.0 || end <= t.0 || x >= t.1));
+                }
+            }
+        }
     }
 }

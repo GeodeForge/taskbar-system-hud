@@ -7,7 +7,7 @@ use crate::lang::{self, fill, tr};
 use crate::look::{Palette, Rgb};
 use crate::pack::*;
 use crate::sample::fmt_rate;
-use crate::shelf::{Shelf, WIDE_STEP};
+use crate::shelf::{Shelf, View, WIDE_STEP};
 use crate::span::{marks, Marks, Span};
 use windows::core::{s, w, Interface, GUID, HRESULT, HSTRING, PCSTR};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
@@ -99,6 +99,31 @@ fn lines_of(meter: usize) -> &'static [Line] {
     [&CPU_LINES[..], &RAM_LINES, &GPU_LINES, &NET_LINES, &HEAT_LINES][meter]
 }
 
+/// With several computers ticked, each computer's lines in a graph: the first solid, a second dashed. The top speed and
+/// the shades of highest values are left out, so that the computers can be told apart. Each computer's count of
+/// processes is its dashed line in the CPU graph, all on one scale.
+fn lines_of_many(meter: usize) -> &'static [Line] {
+    [&CPU_LINES[..], &RAM_LINES, &GPU_LINES, &NET_LINES[..2], &HEAT_LINES][meter]
+}
+
+/// More colours for the computers, after the window's three. Each is at least 3 to 1 against the graphs' paper in light
+/// and in dark (test computer_colours_stand_out). Beyond ten computers the colours repeat.
+const MORE_COLOURS: [Rgb; 7] =
+    [(0xd6, 0x27, 0x28), (0x94, 0x67, 0xbd), (0xa0, 0x62, 0x55), (0xc8, 0x4f, 0xa8), (0x80, 0x80, 0x80), (0x80, 0x8a, 0x10), (0x10, 0x8c, 0xa0)];
+
+/// The colour of the computer in place `i` of the choice.
+pub fn computer_colour(p: &Palette, i: usize) -> Rgb {
+    match i % 10 {
+        i if i < 3 => p.series[i],
+        i => MORE_COLOURS[i - 3],
+    }
+}
+
+/// What a computer is called in the graphs and the totals.
+pub fn view_name(view: &View) -> String {
+    view.who.clone().unwrap_or_else(|| tr("This computer").to_string())
+}
+
 fn about(meter: usize) -> Option<About> {
     [Some(About::Cpu), Some(About::Ram), Some(About::Gpu), Some(About::Net), None][meter]
 }
@@ -121,7 +146,7 @@ pub struct Point {
 
 /// The points of one line, in pieces that end where the log has a gap. No piece has much more than one point for
 /// each unit of width.
-fn points(shelf: &Shelf, span: Span, width: f32, line: &Line) -> Vec<Vec<Point>> {
+fn points(shelf: &View, span: Span, width: f32, line: &Line) -> Vec<Vec<Point>> {
     let each = span.long() / width.max(1.0) as f64;
     let close = near(span, width);
     let mut pieces: Vec<Vec<Point>> = Vec::new();
@@ -205,6 +230,8 @@ pub struct Chart {
     writer: IDWriteFactory,
     text: IDWriteTextFormat,
     bold: IDWriteTextFormat,
+    /// For a computer's second line, when several are ticked.
+    dashes: Option<ID2D1StrokeStyle>,
     paint: Option<Paint>,
 }
 
@@ -251,7 +278,9 @@ impl Chart {
             let dots = writer.CreateEllipsisTrimmingSign(&text).ok()?;
             let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
             text.SetTrimming(&trim, &dots).ok()?;
-            Some(Chart { factory, writer, text, bold, paint: None })
+            let dashed = D2D1_STROKE_STYLE_PROPERTIES { dashStyle: D2D1_DASH_STYLE_DASH, ..Default::default() };
+            let dashes = factory.CreateStrokeStyle(&dashed, None).ok();
+            Some(Chart { factory, writer, text, bold, dashes, paint: None })
         }
     }
 
@@ -345,10 +374,25 @@ impl Chart {
         let x_of = |t: f64| left + ((t - span.from) / span.long()) as f32 * (right - left);
         let range = range_text(span);
         self.write(&range, &self.bold, (left, 0.0, right, TOP_ROW), 0, p.ink);
-        // How to pick a stretch, while nothing is picked and there is room beside the dates.
+        // How to pick a stretch, while nothing is picked; and with several computers ticked, that their lines can lie
+        // on
+        // top of one another. The note comes
+        // first, and each is shown only where there is room beside the dates.
         let hint = tr("Shift and drag to pick a stretch, with Ctrl to add more. Esc clears.");
-        if scene.picked.is_empty() && self.width(&range, &self.bold) + self.width(hint, &self.text) + 40.0 < right - left {
-            self.write(hint, &self.text, (left, 0.0, right, TOP_ROW), 2, p.soft);
+        let overlap = tr("Each computer has its own colour, and their lines can lie on top of one another.");
+        let mut said: Vec<&str> = Vec::new();
+        if scene.shelf.views.len() > 1 {
+            said.push(overlap);
+        }
+        if scene.picked.is_empty() {
+            said.push(hint);
+        }
+        let room = right - left - self.width(&range, &self.bold) - 40.0;
+        while !said.is_empty() && self.width(&said.join("   "), &self.text) > room {
+            said.pop();
+        }
+        if !said.is_empty() {
+            self.write(&said.join("   "), &self.text, (left, 0.0, right, TOP_ROW), 2, p.soft);
         }
 
         let meters: Vec<usize> = (0..METERS.len()).filter(|m| scene.shown >> m & 1 == 1).collect();
@@ -357,7 +401,7 @@ impl Chart {
         let summary = if scene.picked.is_empty() {
             Vec::new()
         } else {
-            crate::summary::totals(scene.shelf, scene.picked, near(span, right - left)).lines(scene.unit)
+            crate::summary::summary(scene.shelf, scene.picked, near(span, right - left), scene.unit)
         };
         // The first line, in bold, has a row of its own across the width, and wraps if it must; the others go in up
         // to three columns. The graphs keep room enough to be read: lines that do not fit are left to the
@@ -459,9 +503,9 @@ impl Chart {
         let p = &scene.palette;
         let (left, top, right, bottom) = area;
         let unit = if scene.unit == Unit::Off { Unit::Celsius } else { scene.unit };
-        let lines = lines_of(meter);
-        let all: Vec<_> = lines.iter().map(|l| points(scene.shelf, scene.span, right - left, l)).collect();
-        let shared = lines.iter().zip(&all).filter(|(l, _)| !l.alone);
+        let traces = traces(scene, meter);
+        let all: Vec<_> = traces.iter().map(|t| points(t.view, scene.span, right - left, t.line)).collect();
+        let shared = traces.iter().zip(&all).filter(|(t, _)| !t.line.alone);
         let highest = shared.flat_map(|(_, p)| p.iter().flatten()).map(|p| p.most).fold(0.0, f64::max);
         let scale = match meter {
             3 => Scale::Rate { most: (highest * 1.2).max(2_097_152.0) },
@@ -469,9 +513,11 @@ impl Chart {
             _ => Scale::Percent,
         };
         let y_of = |v: f64| bottom - 1.0 - scale.share(v) * (bottom - top - 3.0);
-        // A line on its own scale: from nothing to a little above its highest value in view.
-        let own = |pieces: &Vec<Vec<Point>>| {
-            let most = pieces.iter().flatten().map(|p| p.most).fold(1.0, f64::max) * 1.15;
+        // The lines on their own scale (the counts of processes, one for each computer) share it: from nothing to a
+        // little above the highest of them in view, so that the computers' counts can be compared.
+        let alone_most = traces.iter().zip(&all).filter(|(t, _)| t.line.alone).flat_map(|(_, p)| p.iter().flatten()).map(|p| p.most).fold(0.0, f64::max);
+        let alone = {
+            let most = alone_most.max(1.0) * 1.15;
             move |v: f64| bottom - 1.0 - (v / most).clamp(0.0, 1.0) as f32 * (bottom - top - 3.0)
         };
         let mut lowest = f32::INFINITY;
@@ -484,49 +530,53 @@ impl Chart {
             self.rule((left, y), (right, y), p.grid, 1.0);
             self.write(&text, &self.text, (0.0, y - 9.0, left - 8.0, y + 9.0), 2, p.soft);
         }
-        if meter == 3 {
+        if meter == 3 && scene.shelf.views.len() == 1 {
             self.changes(scene, area, x_of);
         }
         if let Some((target, _)) = self.ink(p.ink, 1.0) {
             target.PushAxisAlignedClip(&rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
-            for (line, pieces) in lines.iter().zip(&all) {
-                for piece in pieces.iter().filter(|_| line.most.is_some()) {
-                    self.band(piece, p.series[line.color], x_of, &y_of);
+            for (trace, pieces) in traces.iter().zip(&all) {
+                for piece in pieces.iter().filter(|_| trace.shade) {
+                    self.band(piece, trace.colour, x_of, &y_of);
                 }
             }
-            for (line, pieces) in lines.iter().zip(&all).rev() {
-                let alone = own(pieces);
-                let y_of: &dyn Fn(f64) -> f32 = if line.alone { &alone } else { &y_of };
+            for (trace, pieces) in traces.iter().zip(&all).rev() {
+                let y_of: &dyn Fn(f64) -> f32 = if trace.line.alone { &alone } else { &y_of };
                 for piece in pieces {
-                    self.curve(piece, p.series[line.color], x_of, y_of);
+                    self.curve(piece, trace.colour, trace.dashed, x_of, y_of);
                 }
             }
             target.PopAxisAlignedClip();
         }
-        // A line on its own scale says what it is and how high its scale reaches, so it is not read against the
-        // percentages at the side.
-        for (line, pieces) in lines.iter().zip(&all).filter(|(l, _)| l.alone) {
-            let most = pieces.iter().flatten().map(|p| p.most).fold(0.0, f64::max);
-            if most <= 0.0 {
-                continue;
-            }
-            let text = fill("{0} processes", &[&format!("{most:.0}")]);
+        // The lines on their own scale say what they are and how high their scale reaches, so they are not read against
+        // the percentages at the side: in their colour for one computer, dashed and in the soft ink for several.
+        if let Some(first) = traces.iter().find(|t| t.line.alone).filter(|_| alone_most > 0.0) {
+            let text = fill("{0} processes", &[&format!("{alone_most:.0}")]);
             let wide = self.width(&text, &self.text);
             let x = right - 6.0 - wide;
             if x - 18.0 > left && bottom - top >= 34.0 {
-                self.rule((x - 16.0, top + 10.5), (x - 4.0, top + 10.5), p.series[line.color], 2.0);
+                let mark = if scene.shelf.views.len() > 1 { p.soft } else { first.colour };
+                if scene.shelf.views.len() > 1 {
+                    for i in 0..2 {
+                        let from = x - 16.0 + i as f32 * 7.0;
+                        self.rule((from, top + 10.5), (from + 4.0, top + 10.5), mark, 2.0);
+                    }
+                } else {
+                    self.rule((x - 16.0, top + 10.5), (x - 4.0, top + 10.5), mark, 2.0);
+                }
                 self.write(&text, &self.text, (x, top + 2.0, right - 6.0, top + 19.0), 0, p.soft);
             }
         }
-        self.head(scene, meter, &all, unit, area)
+        self.head(scene, meter, &traces, &all, unit, area)
     }
 
     /// A thin mark wherever another connection took over.
     unsafe fn changes(&self, scene: &Scene, area: (f32, f32, f32, f32), x_of: &dyn Fn(f64) -> f32) {
         let mut last: Option<&str> = None;
         let mut marks = Vec::new();
+        let Some(view) = scene.shelf.views.first() else { return };
         for day in day_of(scene.span.from as i64)..=day_of(scene.span.to as i64) {
-            let Some(notes) = scene.shelf.notes.get(&day) else { continue };
+            let Some(notes) = view.notes.get(&day) else { continue };
             for note in notes.iter().filter(|n| n.about == About::Net) {
                 let at = (day * DAY_SECONDS + note.row as i64 * STEP) as f64;
                 let inside = (scene.span.from..=scene.span.to).contains(&at);
@@ -571,20 +621,23 @@ impl Chart {
         }
     }
 
-    unsafe fn curve(&self, piece: &[Point], c: Rgb, x_of: &dyn Fn(f64) -> f32, y_of: &dyn Fn(f64) -> f32) {
+    unsafe fn curve(&self, piece: &[Point], c: Rgb, dashed: bool, x_of: &dyn Fn(f64) -> f32, y_of: &dyn Fn(f64) -> f32) {
         let line: Vec<_> = piece.iter().map(|p| (x_of(p.at), y_of(p.mean))).collect();
         if let [(x, y)] = line[..] {
             self.fill((x - 1.0, y - 1.0, x + 1.0, y + 1.0), c, 1.0);
         } else if let (Some(shape), Some((target, brush))) = (self.shape(&line, false), self.ink(c, 1.0)) {
-            target.DrawGeometry(&shape, brush, 1.6, None);
+            let dashes = self.dashes.as_ref().filter(|_| dashed);
+            target.DrawGeometry(&shape, brush, 1.6, dashes);
         }
     }
 
-    /// The name of the meter, what it measured, and its values at the pointer or at the right edge.
+    /// The name of the meter, what it measured, and its values at the pointer or at the right edge. With several
+    /// computers ticked each value is marked in its computer's colour and named, which makes the heading the legend.
     unsafe fn head(
         &self,
         scene: &Scene,
         meter: usize,
+        traces: &[Trace],
         all: &[Vec<Vec<Point>>],
         unit: Unit,
         area: (f32, f32, f32, f32),
@@ -598,42 +651,56 @@ impl Chart {
             PROCESSES => format!("{v:.0}"),
             _ => format!("{v:.0}%"),
         };
+        let many = scene.shelf.views.len() > 1;
         let each = scene.span.long() / (right - left) as f64;
         let row = if near(scene.span, right - left) { STEP } else { WIDE_STEP };
-        // A mark for the line or the shade, the value and what it is.
-        let mut values: Vec<(Rgb, bool, String, String)> = Vec::new();
-        for (line, pieces) in lines_of(meter).iter().zip(all) {
+        // A mark for the line or the shade, the value and what it is; and whether it may be left out for want of room.
+        let mut values: Vec<Mark> = Vec::new();
+        for (trace, pieces) in traces.iter().zip(all) {
             let at = match scene.cursor {
                 Some(at) => nearest(pieces, at, (each * 1.5).max(row as f64)),
                 None => pieces.iter().flatten().rfind(|p| p.at <= scene.span.to).copied(),
             };
-            let Some(at) = at else { continue };
-            let c = p.series[line.color];
-            values.push((c, false, write(line.column, at.mean), tr(line.label).into()));
-            if line.most.is_some() {
-                values.push((c, true, write(line.column, at.most), tr("highest").into()));
+            let label = if many && !trace.dashed { view_name(trace.view) } else { tr(trace.line.label).to_string() };
+            let Some(at) = at else {
+                // With several computers, one with nothing here is still named, so the legend is whole.
+                if many && !trace.dashed {
+                    values.push(Mark { colour: trace.colour, shade: false, dashed: false, text: "–".into(), label, spare: false });
+                }
+                continue;
+            };
+            let text = write(trace.line.column, at.mean);
+            values.push(Mark { colour: trace.colour, shade: false, dashed: trace.dashed, text, label, spare: trace.dashed });
+            if trace.shade {
+                let text = write(trace.line.column, at.most);
+                values.push(Mark { colour: trace.colour, shade: true, dashed: false, text, label: tr("highest").into(), spare: true });
             }
         }
         let about_at = scene.cursor.unwrap_or(scene.span.to.min(crate::dates::now() as f64)) as i64;
         let latest = all.iter().flatten().flatten().map(|p| p.at).filter(|t| *t <= about_at as f64).fold(0.0, f64::max);
-        let detail = about(meter).and_then(|a| {
-            let note = scene.shelf.note(about_at, a).or_else(|| scene.shelf.note(latest as i64, a))?;
+        let detail = about(meter).filter(|_| !many).and_then(|a| {
+            let view = scene.shelf.views.first()?;
+            let note = view.note(about_at, a).or_else(|| view.note(latest as i64, a))?;
             // The log keeps the connection's words in English; they are shown in the window's language.
             Some(if a == About::Net { lang::connection(note) } else { note.to_string() })
         });
         let detail = detail.as_deref();
         let title = tr(METERS[meter]);
-        let words: Vec<String> = values.iter().map(|v| format!("{} {}", v.3, v.2)).collect();
+        let words: Vec<String> = values.iter().filter(|v| v.text != "–").map(|v| format!("{} {}", v.label, v.text)).collect();
         let said = format!("{} {}: {}", title, detail.unwrap_or(""), words.join(", "));
 
         let name = self.width(title, &self.bold);
-        let wide = |v: &(Rgb, bool, String, String)| {
-            16.0 + self.width(&v.2, &self.bold) + 4.0 + self.width(&v.3, &self.text) + 14.0
-        };
+        let wide = |v: &Mark| 16.0 + self.width(&v.text, &self.bold) + 4.0 + self.width(&v.label, &self.text) + 14.0;
         let room = right - left - name - 20.0;
         if values.iter().map(wide).sum::<f32>() > room {
-            values.retain(|v| !v.1);
+            values.retain(|v| !v.spare);
         }
+        // Still too many: as many as fit, from the first; the screen-reader text has them all.
+        let mut used = 0.0;
+        values.retain(|v| {
+            used += wide(v);
+            used <= room
+        });
         let mut x = right + 14.0 - values.iter().map(wide).sum::<f32>();
         self.write(title, &self.bold, (left, top, left + name + 4.0, under), 0, p.ink);
         if let Some(detail) = detail {
@@ -641,18 +708,64 @@ impl Chart {
         }
         let middle = (top + under) / 2.0;
         for value in &values {
-            let (c, shade, text, label) = value;
-            if *shade {
-                self.fill((x, middle - 4.0, x + 11.0, middle + 4.0), *c, BAND + 0.1);
+            let c = value.colour;
+            if value.shade {
+                self.fill((x, middle - 4.0, x + 11.0, middle + 4.0), c, BAND + 0.1);
+            } else if value.dashed {
+                self.fill((x, middle - 1.0, x + 4.0, middle + 1.0), c, 1.0);
+                self.fill((x + 7.0, middle - 1.0, x + 11.0, middle + 1.0), c, 1.0);
             } else {
-                self.fill((x, middle - 1.0, x + 11.0, middle + 1.0), *c, 1.0);
+                self.fill((x, middle - 1.0, x + 11.0, middle + 1.0), c, 1.0);
             }
-            let after = x + 16.0 + self.width(text, &self.bold);
-            self.write(text, &self.bold, (x + 16.0, top, after + 2.0, under), 0, p.ink);
-            self.write(label, &self.text, (after + 4.0, top, x + wide(value) - 10.0, under), 0, p.soft);
+            let after = x + 16.0 + self.width(&value.text, &self.bold);
+            self.write(&value.text, &self.bold, (x + 16.0, top, after + 2.0, under), 0, p.ink);
+            self.write(&value.label, &self.text, (after + 4.0, top, x + wide(value) - 10.0, under), 0, p.soft);
             x += wide(value);
         }
         said
+    }
+}
+
+/// One value in a graph's heading.
+struct Mark {
+    colour: Rgb,
+    shade: bool,
+    dashed: bool,
+    text: String,
+    label: String,
+    spare: bool,
+}
+
+/// One line drawn in a graph: whose, which, in what colour, and how.
+struct Trace<'a> {
+    view: &'a View,
+    line: &'static Line,
+    colour: Rgb,
+    dashed: bool,
+    shade: bool,
+}
+
+/// The lines of a graph: one computer's as before, or, with several ticked, each computer's in its own colour.
+fn traces<'a>(scene: &Scene<'a>, meter: usize) -> Vec<Trace<'a>> {
+    let p = &scene.palette;
+    match &scene.shelf.views[..] {
+        [one] => lines_of(meter)
+            .iter()
+            .map(|line| Trace { view: one, line, colour: p.series[line.color], dashed: false, shade: line.most.is_some() })
+            .collect(),
+        views => views
+            .iter()
+            .enumerate()
+            .flat_map(|(i, view)| {
+                lines_of_many(meter).iter().enumerate().map(move |(j, line)| Trace {
+                    view,
+                    line,
+                    colour: computer_colour(p, i),
+                    dashed: j > 0,
+                    shade: false,
+                })
+            })
+            .collect(),
     }
 }
 
@@ -684,10 +797,10 @@ mod tests {
     use crate::shelf::Sheet;
     use std::sync::Arc;
 
-    fn shelf() -> Shelf {
-        let mut s = Shelf::default();
+    fn shelf() -> View {
+        let mut s = View::default();
         let rows = (0..ROWS).map(|i| {
-            let mut r = EMPTY;
+            let mut r = OWN_EMPTY;
             r[CPU] = 20;
             r[CPU_MOST] = if i == 100 { 200 } else { 30 };
             (!(200..300).contains(&i)).then_some(r)
@@ -720,6 +833,54 @@ mod tests {
     }
 
     #[test]
+    fn computer_colours_stand_out() {
+        for dark in [false, true] {
+            let p = Palette::plain(dark);
+            for c in MORE_COLOURS {
+                let against = crate::look::contrast(c, p.paper);
+                assert!(against >= 3.0, "{c:?} on {:?}: {against:.2}", p.paper);
+            }
+            let first: Vec<Rgb> = (0..10).map(|i| computer_colour(&p, i)).collect();
+            assert!(first.iter().enumerate().all(|(i, c)| !first[..i].contains(c)), "ten colours, all different");
+            assert_eq!(computer_colour(&p, 10), computer_colour(&p, 0));
+        }
+    }
+
+    /// With several computers ticked, each graph draws each computer's lines in that computer's colour, the second
+    /// dashed, and none of the shades or lines on their own scale; with one, the graphs are as before.
+    #[test]
+    fn each_ticked_computer_has_its_own_lines() {
+        let mut shelf = Shelf::default();
+        for who in [None, Some("nas".to_string()), Some("pi".to_string())] {
+            shelf.views.push(View { who, ..shelf_view() });
+        }
+        let p = Palette::plain(false);
+        let scene = |shelf| Scene { shelf, span: Span { from: 0.0, to: 1.0 }, shown: 31, cursor: None, unit: Unit::Celsius, palette: p, message: None, picked: &[] };
+        let three = scene(&shelf);
+        let net = traces(&three, 3);
+        assert_eq!(net.len(), 6);
+        assert_eq!(net.iter().map(|t| (t.colour, t.dashed, t.line.column)).collect::<Vec<_>>(), [
+            (p.series[0], false, DOWN), (p.series[0], true, UP),
+            (p.series[1], false, DOWN), (p.series[1], true, UP),
+            (p.series[2], false, DOWN), (p.series[2], true, UP),
+        ]);
+        assert!(net.iter().all(|t| !t.shade && !t.line.alone));
+        assert_eq!(traces(&three, 0).len(), 6, "each computer's processes are its dashed line");
+        assert!(traces(&three, 0).iter().all(|t| t.dashed == (t.line.column == PROCESSES)));
+        assert_eq!(view_name(&three.shelf.views[0]), "This computer");
+        assert_eq!(view_name(&three.shelf.views[2]), "pi");
+        let mut alone = Shelf::default();
+        alone.views.push(shelf_view());
+        let one = scene(&alone);
+        assert_eq!(traces(&one, 0).iter().map(|t| (t.line.column, t.shade)).collect::<Vec<_>>(), [(CPU, true), (PROCESSES, false)]);
+        assert_eq!(traces(&one, 3).len(), 3);
+    }
+
+    fn shelf_view() -> View {
+        shelf()
+    }
+
+    #[test]
     fn scales_run_from_the_bottom_to_the_top() {
         for scale in [Scale::Percent, Scale::Rate { most: 1e9 }, Scale::Heat { most: 100.0 }] {
             let shares: Vec<f32> = scale.ticks(Unit::Celsius).iter().map(|t| scale.share(t.0)).collect();
@@ -743,7 +904,9 @@ mod tests {
         let span = Span { from: to - view[0] * 3600.0, to };
         let loader = Loader::start(std::env::var("LOGS").map(std::path::PathBuf::from).unwrap_or_else(|_| crate::log::folder().unwrap()), || {});
         let (from, until) = (day_of(span.from as i64), day_of(to as i64));
-        loader.wish(Wish { archive: true, from, to: until, close: near(span, w as f32) });
+        // LOG_OTHER names other computers to show, split by commas; "-" is this one.
+        let who = std::env::var("LOG_OTHER").map_or(vec![None], |o| o.split(',').map(|n| (n != "-").then(|| n.to_string())).collect());
+        loader.wish(Wish { archive: true, from, to: until, close: near(span, w as f32), who });
         std::thread::sleep(std::time::Duration::from_secs(4));
         let mut palette = Palette::plain(std::env::var("DARK").is_ok());
         palette.accent = palette.series[0];

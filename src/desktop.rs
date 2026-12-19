@@ -2,8 +2,8 @@
 
 use heat::{Unit, Zones};
 use paint::{Painter, Readings};
-use place::{cells, gaps, place_some, width, Gap, Layout, Modules, Want, CPU, GPU, NAMES, NET, OWN, RAM};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use place::{cells, gaps_with_start, place_some_at, width, Gap, Layout, Modules, Want, CPU, GPU, METERS, NET, OWN, RAM};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
@@ -15,7 +15,7 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::*;
@@ -46,6 +46,9 @@ const MENU_HEAT: usize = 20;
 const MENU_CPU_HEAT: usize = 30;
 const MENU_GRAPHS: usize = 8;
 const GRAPHS_NAME: PCWSTR = w!("Graphs");
+const MENU_PANEL: usize = 9;
+/// Posted to the meters' own thread by the icon by the clock and the panel: show the meters' menu.
+const MENU_ASKED: u32 = WM_APP + 7;
 const HEAT_NAME: PCWSTR = w!("Temperature");
 const LOOK_EVERY: u64 = 2;
 const GPU_RETRY: u64 = 60;
@@ -53,13 +56,17 @@ const GPU_QUICK_TRIES: u32 = 60;
 const AMD_TRIES: u32 = 5;
 const OWN_KEY: PCWSTR = w!("Software\\Taskbar System HUD");
 
-static MODULES: AtomicU8 = AtomicU8::new(Modules::ALL.0);
+/// This computer's own meters, as the menu leaves them: the four lowest bits of place::Modules.
+static MODULES: AtomicU32 = AtomicU32::new(Modules::ALL.0 as u32);
 
 fn modules() -> Modules {
-    Modules(MODULES.load(Ordering::SeqCst))
+    Modules(MODULES.load(Ordering::SeqCst) as u128)
 }
 
 static HEAT: AtomicU8 = AtomicU8::new(0);
+/// Explorer started again, so the icon by the clock is put back.
+static EXPLORER_AGAIN: AtomicBool = AtomicBool::new(false);
+static EXPLORER_MESSAGE: AtomicU32 = AtomicU32::new(0);
 /// Whether the meters draw graphs where there is room; without them they take the short form.
 static GRAPHS: AtomicBool = AtomicBool::new(true);
 
@@ -218,6 +225,8 @@ fn taken_space(uia: &IUIAutomation) -> Option<Vec<Gap>> {
         let cache = uia.CreateCacheRequest().ok()?;
         cache.AddProperty(UIA_BoundingRectanglePropertyId).ok()?;
         cache.AddProperty(UIA_ClassNamePropertyId).ok()?;
+        cache.AddProperty(UIA_ProcessIdPropertyId).ok()?;
+        cache.AddProperty(UIA_AutomationIdPropertyId).ok()?;
         let pane = VARIANT::from(UIA_PaneControlTypeId.0);
         let panes = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &pane).ok()?;
         let not_panes = uia.CreateNotCondition(&panes).ok()?;
@@ -225,15 +234,21 @@ fn taken_space(uia: &IUIAutomation) -> Option<Vec<Gap>> {
         let found = root.FindAllBuildCache(TreeScope_Descendants, &not_panes, &cache).ok()?;
         let mut taken = Vec::new();
         let mut tray_from = wide;
+        let mut start = None;
+        let me = GetCurrentProcessId() as i32;
         for i in 0..found.Length().ok()? {
             let Ok(item) = found.GetElement(i) else { continue };
             let Ok(r) = item.CachedBoundingRectangle() else { continue };
-            let (from, to) = (r.left - bar.left, r.right - bar.left);
-            if to <= from || to - from > wide * 9 / 10 {
+            let mine = item.CachedProcessId().is_ok_and(|p| p == me);
+            if !place::blocks((r.left, r.top, r.right, r.bottom), (bar.left, bar.top, bar.right, bar.bottom), mine) {
                 continue;
             }
+            let (from, to) = (r.left - bar.left, r.right - bar.left);
             if item.CachedClassName().is_ok_and(|c| c.to_string().starts_with("SystemTray.")) {
                 tray_from = tray_from.min(from);
+            }
+            if item.CachedAutomationId().is_ok_and(|a| a == "StartButton") {
+                start = Some(from);
             }
             taken.push((from, to));
         }
@@ -246,7 +261,7 @@ fn taken_space(uia: &IUIAutomation) -> Option<Vec<Gap>> {
                 tray_from = tray_from.min(r.left - bar.left);
             }
         }
-        Some(gaps(&taken, tray_from))
+        Some(gaps_with_start(&taken, tray_from, start))
     }
 }
 
@@ -269,11 +284,15 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
     let mut amd = None;
     let mut amd_next = 0;
     let mut amd_tries = AMD_TRIES;
-    // Which meters have shown a temperature, and whether the other computer has reported a GPU, since the start or
+    // Which meters have shown a temperature, and whether each other computer has reported a GPU, since the start or
     // since its address changed: their room is kept from then on, so the bar does not jump when a reading is missed.
-    let mut seen_heat = 0u8;
-    let mut other_gpu = false;
-    let mut other_address = String::new();
+    let mut seen_heat = 0u128;
+    let mut other_gpu = [false; remote::MOST];
+    // Whether each listed computer has answered since the meters started or its address changed, and the alerts' clock.
+    let mut answered = [false; remote::MOST];
+    let mut watch = crate::alert::Watch::default();
+    let started = Instant::now();
+    let mut other_address: [String; remote::MOST] = Default::default();
     let mut next = Instant::now();
     loop {
         let modules = modules();
@@ -292,7 +311,8 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
         if uia.is_none() {
             uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
         }
-        let free = if tick % LOOK_EVERY == 0 { uia.as_ref().and_then(taken_space) } else { None };
+        let looking = tick % LOOK_EVERY == 0;
+        let free = if looking { uia.as_ref().and_then(taken_space) } else { None };
         let now = Instant::now();
         next = (next + SAMPLE).max(now);
         std::thread::sleep(next - now);
@@ -338,8 +358,35 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
         let zone_heat = zones.as_mut().and_then(|z| z.read());
         let cpu_heat = helper::read().or(amd_heat).or(zone_heat);
 
+        // What another computer may read, if this one shares its meters (share.rs): only the meters turned on here, and
+        // temperatures only as the meters show them (review030 F8).
+        let ram_on = ram.filter(|_| modules.has(RAM));
+        let gpu_on = graphics.filter(|_| modules.has(GPU));
+        let net_shared = net.filter(|_| modules.has(NET) && !testing);
+        crate::share::set(crate::share::Now {
+            cpu: cpu.filter(|_| modules.has(CPU)),
+            cpu_heat: cpu_heat.filter(|_| cpu_heat_shown),
+            ram: ram_on.map(|m| m.percent()),
+            ram_used: ram_on.map(|m| m.used as f64),
+            ram_total: ram_on.map(|m| m.total as f64),
+            gpu: gpu_on.map(|g| g.load),
+            gpu_used: gpu_on.filter(|g| g.memory.total > 0).map(|g| g.memory.used as f64),
+            gpu_total: gpu_on.filter(|g| g.memory.total > 0).map(|g| g.memory.total as f64),
+            gpu_heat: gpu_on.and_then(|g| g.celsius).filter(|_| unit != Unit::Off),
+            gpu_built_in: gpu_on.is_some_and(|g| g.built_in),
+            down: net_shared.map(|n| n.0),
+            up: net_shared.map(|n| n.1),
+            processes: processes.filter(|_| modules.has(CPU)).map(f64::from),
+        });
+        let wanted_list = remote::saved();
+        let own_show = remote::own_show();
+        let others: Vec<Option<remote::Reading>> = (0..remote::MOST).map(|k| remote::latest(k, &wanted_list[k].address)).collect();
         // One more after logging was turned off, so that the log closes its file.
         if logging || logged {
+            // The other computers' figures go in the same row, so that one log holds them all.
+            for (k, other) in others.iter().enumerate() {
+                log::tell(log::Message::Other(k, other.as_ref().map(|o| o.host.clone())));
+            }
             let top = shared.lock().unwrap().net_top;
             log::tell(log::Message::Net(modules.has(NET)));
             log::tell(log::Message::Second(log::Second {
@@ -354,23 +401,48 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
                 net: net.filter(|_| modules.has(NET) && !testing),
                 top: top.filter(|_| modules.has(NET)),
                 processes: processes.filter(|_| modules.has(CPU)).map(f64::from),
+                other: std::array::from_fn(|k| {
+                    let o = others[k].as_ref();
+                    log::Other {
+                        cpu: o.and_then(|o| o.cpu),
+                        cpu_heat: o.and_then(|o| o.cpu_heat).filter(|_| unit != Unit::Off),
+                        ram: o.and_then(|o| o.ram),
+                        gpu: o.and_then(|o| o.gpu),
+                        gpu_heat: o.and_then(|o| o.gpu_heat).filter(|_| unit != Unit::Off),
+                        down: o.and_then(|o| o.down),
+                        up: o.and_then(|o| o.up),
+                        processes: o.and_then(|o| o.processes),
+                    }
+                }),
             }));
         }
         logged = logging;
 
         let mut s = shared.lock().unwrap();
-        s.cpu.push(cpu);
-        s.ram.push(ram.map(|m| m.percent()));
-        s.gpu.push(graphics.map(|g| g.load));
-        let rate = net.map(|n| n.0 + n.1);
-        if testing {
-            s.net.push_without_peak(rate);
-            s.down.push_without_peak(net.map(|n| n.0));
-            s.up.push_without_peak(net.map(|n| n.1));
-        } else {
-            s.net.push(rate);
-            s.down.push(net.map(|n| n.0));
-            s.up.push(net.map(|n| n.1));
+        let show = |c: f64, limit| unit.write(c).map(|text| (text, heat::warmth(c, limit)));
+        {
+            let me = &mut s.computers[0];
+            me.cpu.push(cpu);
+            me.ram.push(ram.map(|m| m.percent()));
+            me.gpu.push(graphics.map(|g| g.load));
+            let rate = net.map(|n| n.0 + n.1);
+            if testing {
+                me.net.push_without_peak(rate);
+                me.down.push_without_peak(net.map(|n| n.0));
+                me.up.push_without_peak(net.map(|n| n.1));
+            } else {
+                me.net.push(rate);
+                me.down.push(net.map(|n| n.0));
+                me.up.push(net.map(|n| n.1));
+            }
+            me.ram_detail = ram;
+            me.gpu_detail = graphics.map(|g| g.memory);
+            me.gpu_built_in = graphics.is_some_and(|g| g.built_in);
+            me.net_detail = net;
+            me.cpu_heat = cpu_heat.and_then(|c| show(c, None));
+            me.gpu_heat = graphics.and_then(|g| show(g.celsius?, g.limit));
+        }
+        if !testing {
             if let (Some(top), Some((down, _))) = (s.net_top, net) {
                 s.net_top = Some(top.max(down));
             }
@@ -378,52 +450,86 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
         if !speed::on() || !net_on() {
             s.net_top = None;
         }
-        s.ram_detail = ram;
-        s.gpu_detail = graphics.map(|g| g.memory);
-        s.net_detail = net;
         s.light = light;
         s.processes = processes;
-        let show = |c: f64, limit| unit.write(c).map(|text| (text, heat::warmth(c, limit)));
-        s.heat[CPU] = cpu_heat.and_then(|c| show(c, None));
-        s.heat[GPU] = graphics.and_then(|g| show(g.celsius?, g.limit));
         if let Some(free) = free {
             s.gaps = free;
         }
-        // Another computer's meters keep their places while an address is saved, so the bar does not jump when it
-        // goes quiet for a moment.
-        let other = remote::latest();
-        let address = remote::saved();
-        let other_wanted = remote::parse(&address).is_some();
-        if address != other_address {
-            other_address = address;
-            seen_heat &= !(1 << remote::CPU | 1 << remote::GPU);
-            other_gpu = false;
-            s.rgpu = Default::default();
+        s.spot = remote::spot();
+        // Each other computer's meters keep their places while its address is saved, so the bar does not jump when
+        // it goes quiet for a moment.
+        let mut other_bits = 0u128;
+        let (mut small, mut panel_only) = (0u128, 0u128);
+        for k in 0..remote::MOST {
+            let wanted = &wanted_list[k];
+            let address_wanted = remote::parse(&wanted.address).is_some();
+            if wanted.address != other_address[k] {
+                other_address[k] = wanted.address.clone();
+                seen_heat &= !(1 << remote::first_meter(k) | 1 << (remote::first_meter(k) + 2));
+                other_gpu[k] = false;
+                answered[k] = false;
+                s.computers[k + 1] = Default::default();
+            }
+            let other = others[k].as_ref();
+            other_gpu[k] |= other.is_some_and(|o| o.gpu.is_some());
+            let c = &mut s.computers[k + 1];
+            c.address = wanted.address.trim().to_string();
+            c.cpu.push(other.and_then(|o| o.cpu));
+            c.ram.push(other.and_then(|o| o.ram));
+            c.gpu.push(other.and_then(|o| o.gpu));
+            c.net.push(other.and_then(|o| Some(o.down? + o.up?)));
+            c.down.push(other.and_then(|o| o.down));
+            c.up.push(other.and_then(|o| o.up));
+            c.gpu_built_in = other.is_some_and(|o| o.gpu_built_in);
+            c.gpu_detail = other.and_then(|o| Some(sample::Memory { used: o.gpu_used? as u64, total: o.gpu_total? as u64 }));
+            c.ram_detail = other.and_then(|o| Some(sample::Memory { used: o.ram_used? as u64, total: o.ram_total? as u64 }));
+            c.net_detail = other.and_then(|o| Some((o.down?, o.up?)));
+            c.host = other.map(|o| o.host.clone()).or_else(|| c.host.clone().filter(|_| address_wanted));
+            c.cpu_heat = other.and_then(|o| show(o.cpu_heat?, None));
+            c.gpu_heat = other.and_then(|o| show(o.gpu_heat?, None));
+            // Kept while it is silent, so a notice can still say how full a drive was.
+            if let Some(o) = other {
+                c.drives = o.drives.clone();
+            }
+            answered[k] |= other.is_some();
+            if address_wanted {
+                let bits = remote::bits(k) | if other_gpu[k] { remote::gpu_bit(k) } else { 0 };
+                match wanted.show {
+                    remote::Show::Panel => panel_only |= bits,
+                    remote::Show::Small => {
+                        small |= bits;
+                        other_bits |= bits;
+                    }
+                    remote::Show::Graphs => other_bits |= bits,
+                }
+            }
         }
-        other_gpu |= other.as_ref().is_some_and(|o| o.gpu.is_some());
-        s.rcpu.push(other.as_ref().and_then(|o| o.cpu));
-        s.rram.push(other.as_ref().and_then(|o| o.ram));
-        s.rgpu.push(other.as_ref().and_then(|o| o.gpu));
-        s.remote_gpu = other.as_ref().and_then(|o| Some(sample::Memory { used: o.gpu_used? as u64, total: o.gpu_total? as u64 }));
-        s.rnet.push(other.as_ref().and_then(|o| Some(o.down? + o.up?)));
-        s.rdown.push(other.as_ref().and_then(|o| o.down));
-        s.rup.push(other.as_ref().and_then(|o| o.up));
-        s.remote_ram = other.as_ref().and_then(|o| Some(sample::Memory { used: o.ram_used? as u64, total: o.ram_total? as u64 }));
-        s.remote_net = other.as_ref().and_then(|o| Some((o.down?, o.up?)));
-        s.remote_host = other.as_ref().map(|o| o.host.clone()).or_else(|| other_wanted.then(|| s.remote_host.clone()).flatten());
-        s.heat[remote::CPU] = other.as_ref().and_then(|o| show(o.cpu_heat?, None));
-        s.heat[remote::GPU] = other.as_ref().and_then(|o| show(o.gpu_heat?, None));
-        for (i, h) in s.heat.iter().enumerate() {
-            if h.is_some() {
-                seen_heat |= 1 << i;
+        for m in 0..METERS {
+            if s.heat(m).is_some() {
+                seen_heat |= 1 << m;
             }
         }
         s.warm = if unit == Unit::Off { 0 } else { seen_heat };
         s.graphs = GRAPHS.load(Ordering::SeqCst);
-        let other_bits = if other_wanted { remote::BITS | if other_gpu { 1 << remote::GPU } else { 0 } } else { 0 };
-        s.modules = Modules(self::modules().0 | other_bits);
-        if !other_wanted {
-            s.remote_host = None;
+        // This computer's meters as chosen in Settings: with graphs, small, or only in the panel, as another's are.
+        let mine = self::modules().0;
+        let (on_bar, mine_small, mine_panel) = match own_show {
+            remote::Show::Graphs => (mine, 0, 0),
+            remote::Show::Small => (mine, mine, 0),
+            remote::Show::Panel => (0, 0, mine),
+        };
+        s.modules = Modules(on_bar | other_bits);
+        s.small = small | mine_small;
+        s.everyone = Modules(s.modules.0 | panel_only | mine_panel);
+        s.computers[0].drives = crate::drives::latest();
+        // Notices of trouble, at most once an hour for each cause (alert.rs).
+        let silent: Vec<bool> = (0..remote::MOST)
+            .map(|k| answered[k] && others[k].is_none() && remote::parse(&wanted_list[k].address).is_some())
+            .collect();
+        let causes = crate::alert::holding(&s.computers, &silent);
+        let told = watch.check(started.elapsed().as_secs(), &causes);
+        if crate::alert::on() {
+            crate::alert::tell(told.iter().map(|c| crate::alert::words(c, &s.computers)).collect());
         }
         s.seq += 1;
         s.at = Some(next);
@@ -453,10 +559,10 @@ unsafe fn show_menu() {
     if let Ok(menu) = CreatePopupMenu() {
         let helper_added = helper::added();
         let shown = modules();
-        for (m, name) in NAMES.iter().enumerate().take(OWN) {
+        for m in 0..OWN {
             let check = if shown.has(m) { MF_CHECKED } else { MF_UNCHECKED };
             let last = if shown.toggled(m).is_none() { MF_GRAYED } else { MF_ENABLED };
-            let _ = AppendMenuW(menu, MF_STRING | check | last, MENU_MODULES + m, &HSTRING::from(*name));
+            let _ = AppendMenuW(menu, MF_STRING | check | last, MENU_MODULES + m, &HSTRING::from(place::name(m)));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let unit = heat_unit();
@@ -485,6 +591,17 @@ unsafe fn show_menu() {
         let _ = AppendMenuW(menu, MF_STRING | top_check | has_net, MENU_TOP_SPEED, &HSTRING::from(show_top));
         let _ = AppendMenuW(menu, MF_STRING | measure, MENU_MEASURE, &HSTRING::from(lang::tr("Measure top speed now (uses 50 MB of data)")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        // Whether sharing works, so that a wrong address is not found out only on the other computer (review030 F7).
+        let sharing = match crate::share::status() {
+            serve::Status::Listening(address) => Some(lang::fill("Sharing these meters at {0}", &[&address])),
+            serve::Status::Cannot(address, why) => Some(crate::share::problem_text(&address.to_string(), &why)),
+            serve::Status::Off => None,
+        };
+        if let Some(text) = sharing {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(text));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
+        let _ = AppendMenuW(menu, MF_STRING, MENU_PANEL, &HSTRING::from(lang::tr("Show all computers")));
         let _ = AppendMenuW(menu, MF_STRING, MENU_LOGS, &HSTRING::from(lang::tr("Show logs")));
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &HSTRING::from(lang::tr("Settings")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -502,7 +619,7 @@ unsafe fn show_menu() {
             item @ MENU_MODULES.. if item < MENU_MODULES + OWN => {
                 if let Some(next) = shown.toggled(item - MENU_MODULES) {
                     if save_number(MODULES_NAME, next.0 as u32) {
-                        MODULES.store(next.0, Ordering::SeqCst);
+                        MODULES.store(next.0 as u32, Ordering::SeqCst);
                         if next.has(NET) && !shown.has(NET) && speed::on() {
                             speed::measure_now();
                         }
@@ -539,6 +656,9 @@ unsafe fn show_menu() {
                     say_not_saved();
                 }
             }
+            MENU_PANEL => {
+                let _ = PostMessageW(None, panel::OPEN, WPARAM(0), LPARAM(0));
+            }
             MENU_LOGS => open_window(viewer::CLASS, viewer::ASK),
             MENU_SETTINGS => open_window(settings::CLASS, settings::ASK),
             MENU_INSTALL => setup::install_this(),
@@ -573,7 +693,7 @@ unsafe fn make_tips(widget: HWND) -> Option<HWND> {
     // Several lines, each kept whole; the note stays while the mouse rests on the meter.
     SendMessageW(tips, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(600)));
     SendMessageW(tips, TTM_SETDELAYTIME, Some(WPARAM(TTDT_AUTOPOP as usize)), Some(LPARAM(30_000)));
-    for i in 0..NAMES.len() {
+    for i in 0..METERS {
         let mut empty = [0u16; 1];
         let mut tool = TTTOOLINFOW {
             cbSize: size_of::<TTTOOLINFOW>() as u32,
@@ -611,6 +731,11 @@ extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 show_menu();
                 LRESULT(0)
             }
+            // A click on the meters opens the panel with every computer.
+            WM_LBUTTONUP => {
+                let _ = PostMessageW(None, panel::OPEN, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             CHOICES_CHANGED => {
                 take_choices();
@@ -627,6 +752,16 @@ extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
     }
 }
 
+/// The icon by the clock's window: it also hears when Explorer starts again, which takes every icon away.
+extern "system" fn on_tray(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let again = EXPLORER_MESSAGE.load(Ordering::SeqCst);
+    if again != 0 && msg == again {
+        EXPLORER_AGAIN.store(true, Ordering::SeqCst);
+        return LRESULT(0);
+    }
+    panel::on_tray_message(hwnd, msg, wp, lp)
+}
+
 extern "system" fn on_menu_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
@@ -637,6 +772,8 @@ struct Widget {
     painter: Option<Painter>,
     placed: (i32, i32, i32),
     layout: Layout,
+    /// The meters as they fit, with those in the short form.
+    want: Want,
     readings: Readings,
     /// The hover notes, one for each meter's place.
     tips: Option<HWND>,
@@ -661,7 +798,8 @@ impl Widget {
         )
         .ok()?;
         let tips = make_tips(hwnd);
-        Some(Widget { hwnd, tray, painter: None, placed: (0, 0, 0), layout: Layout::Hidden, readings: Readings::default(), tips })
+        let want = Want { modules: Modules::ALL, warm: 0, graphs: true, tall: false, small: 0, short: 0, named: false };
+        Some(Widget { hwnd, tray, painter: None, placed: (0, 0, 0), layout: Layout::Hidden, want, readings: Readings::default(), tips })
     }
 
     unsafe fn alive(&self) -> bool {
@@ -688,7 +826,7 @@ impl Widget {
         }
         let Some(p) = self.painter.as_mut() else { return true };
         let glide = self.readings.at.map_or(1.0, |at| at.elapsed().as_secs_f32() / SAMPLE.as_secs_f32());
-        p.draw(&self.readings, self.layout, fresh, glide.clamp(0.0, 1.0));
+        p.draw(&self.readings, self.want, self.layout, fresh, glide.clamp(0.0, 1.0));
         let _ = p.present(self.hwnd);
         if fresh && !IsWindowVisible(self.hwnd).as_bool() {
             let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
@@ -740,13 +878,22 @@ impl Widget {
                 from: (g.from as f32 / scale).ceil() as i32,
                 to: (g.to as f32 / scale).floor() as i32,
                 beside_tray: g.beside_tray,
+                before_start: g.before_start,
             })
             .collect();
-        let want = Want { modules, warm: self.readings.warm, graphs: self.readings.graphs };
-        let (x, layout, modules) = place_some(&free, (bar.bottom as f32 / scale) as i32, want);
-        // The painter draws only the meters that found room.
-        self.readings.modules = modules;
-        let want = Want { modules, ..want };
+        let height = (bar.bottom as f32 / scale) as i32;
+        let want = Want {
+            modules,
+            warm: self.readings.warm,
+            graphs: self.readings.graphs,
+            tall: place::tall(height),
+            small: self.readings.small,
+            short: 0,
+            named: true,
+        };
+        let (x, layout, want) = place_some_at(&free, height, want, self.readings.spot);
+        // The painter draws only the meters that found room, as they fit.
+        self.want = want;
         self.layout = layout;
         self.update_tips(want, scale);
         if self.layout == Layout::Hidden {
@@ -789,9 +936,11 @@ fn main() {
         }
         let Ok(instance) = GetModuleHandleW(None) else { return };
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let classes: [(PCWSTR, WNDPROC); 2] = [
+        let classes: [(PCWSTR, WNDPROC); 4] = [
             (WIDGET_CLASS, Some(on_message)),
             (w!("TaskbarSystemHudMenu"), Some(on_menu_message)),
+            (panel::CLASS, Some(panel::on_message)),
+            (panel::TRAY_CLASS, Some(on_tray)),
         ];
         for (name, proc) in classes {
             let class = WNDCLASSW {
@@ -809,20 +958,79 @@ fn main() {
         choices::reload();
         log::start();
         remote::start();
+        crate::share::start();
+        crate::drives::start();
         let shared = Arc::new(Mutex::new(Readings::default()));
         let for_sampler = shared.clone();
         std::thread::spawn(move || sampler(for_sampler));
         speed::set_on(choices::now().top_speed);
-        MODULES.store(Modules::from_saved(read_number(OWN_KEY, MODULES_NAME)).0, Ordering::SeqCst);
+        MODULES.store(Modules::from_saved(read_number(OWN_KEY, MODULES_NAME)).0 as u32, Ordering::SeqCst);
         HEAT.store(Unit::from_saved(read_number(OWN_KEY, HEAT_NAME)) as u8, Ordering::SeqCst);
         GRAPHS.store(read_number(OWN_KEY, GRAPHS_NAME) != Some(0), Ordering::SeqCst);
         speed::start(shared.clone());
 
         SetTimer(None, 0, FRAME_MS, None);
         let mut widget: Option<Widget> = None;
+        let mut panel = panel::Panel::create();
+        let mut tray = panel::Tray::create();
+        if let Some(t) = tray.as_ref() {
+            EXPLORER_MESSAGE.store(t.restarted_message(), Ordering::SeqCst);
+        }
+        let mut tray_seq = 0;
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.message == panel::OPEN && msg.hwnd.is_invalid() {
+                let r = shared.lock().unwrap().clone();
+                // Above the icon when it was clicked, else above the meters, or above the icon while they are hidden.
+                let from_icon = msg.wParam.0 == panel::ICON_CLICK || msg.wParam.0 == panel::NOTICE_CLICK;
+                let by_icon = || tray.as_ref().and_then(|t| t.place());
+                let by_meters = || {
+                    let w = widget.as_ref().filter(|w| IsWindowVisible(w.hwnd).as_bool())?;
+                    let mut r = RECT::default();
+                    GetWindowRect(w.hwnd, &mut r).ok().map(|_| r)
+                };
+                let near = if from_icon { by_icon().or_else(by_meters) } else { by_meters().or_else(by_icon) };
+                let near = near.or_else(|| {
+                    let mut r = RECT::default();
+                    GetWindowRect(taskbar()?, &mut r).ok()?;
+                    Some(RECT { left: r.right - 2, ..r })
+                });
+                if let (Some(p), Some(near)) = (panel.as_mut(), near) {
+                    // A click on a notice shows the panel; if it is open already, it stays open.
+                    if !(msg.wParam.0 == panel::NOTICE_CLICK && p.shown()) {
+                        p.toggle(&r, near, msg.wParam.0 == panel::ICON_CLICK);
+                    }
+                }
+                continue;
+            }
+            if msg.message == MENU_ASKED && msg.hwnd.is_invalid() {
+                show_menu();
+                continue;
+            }
             if msg.message == WM_TIMER && msg.hwnd.is_invalid() {
+                let seq = shared.lock().unwrap().seq;
+                if let Some(t) = tray.as_mut() {
+                    if EXPLORER_AGAIN.swap(false, Ordering::SeqCst) {
+                        t.again(&shared.lock().unwrap());
+                    }
+                    if let Some(notice) = crate::alert::take(std::time::Instant::now()) {
+                        if !t.notify(&notice) {
+                            crate::alert::give_back(&notice);
+                        }
+                    }
+                    if seq != tray_seq {
+                        tray_seq = seq;
+                        let r = shared.lock().unwrap();
+                        // The icon stays by the clock whether or not the meters are on the taskbar.
+                        t.set(true, &r);
+                        t.update(&r);
+                    }
+                }
+                if let Some(p) = panel.as_mut().filter(|p| p.shown()) {
+                    let r = shared.lock().unwrap().clone();
+                    let glide = r.at.map_or(1.0, |at| at.elapsed().as_secs_f32() / SAMPLE.as_secs_f32());
+                    p.refresh(&r, glide.clamp(0.0, 1.0));
+                }
                 if widget.is_none() {
                     widget = Widget::create();
                     // While the taskbar was away, the settings window could not reach the meters.

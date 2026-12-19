@@ -1,15 +1,48 @@
-use crate::place::{cells, Gap, Layout, Modules, Want, NAMES, NET};
+use crate::place::{cells, computer, kind, name, tiles, Gap, Layout, Modules, Want, CPU, GPU, LABEL, NET, RAM, TILE_PAD};
 use crate::lang::{fill, tr};
 use crate::sample::{fmt_rate, Memory, Track};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SystemParametersInfoW, UpdateLayeredWindow, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA,
+};
 
-type Rgb = (u8, u8, u8);
+/// A temperature this close to its limit (about 84°C of 95) pulses: slowly, once every two seconds, deepening toward
+/// the
+/// text's own colour and back, so that it is noticed without nagging and never reads worse than it
+/// does still (review030 F3). It stays still when Windows' "Animation effects" are off.
+pub const PULSE: f64 = 0.8;
+const PULSE_SECONDS: f32 = 2.0;
+const PULSE_DEPTH: f32 = 0.35;
 
+pub fn animations_on() -> bool {
+    let mut on = windows::core::BOOL(1);
+    let asked = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    };
+    asked.is_err() || on.as_bool()
+}
+
+/// How far the pulse has moved the colour now, from 0 to PULSE_DEPTH.
+fn pulse_now() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+    PULSE_DEPTH * (1.0 - (t / PULSE_SECONDS * std::f32::consts::TAU).cos()) / 2.0
+}
+
+/// The colour moved toward the ink, away from the taskbar's own colour, by `part`, so its contrast only grows.
+fn deepen(color: Rgb, light: bool, part: f32) -> Rgb {
+    let ink: Rgb = if light { (0, 0, 0) } else { (0xff, 0xff, 0xff) };
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * part).round() as u8;
+    (mix(color.0, ink.0), mix(color.1, ink.1), mix(color.2, ink.2))
+}
+
+pub type Rgb = (u8, u8, u8);
+
+/// One computer's figures: this one's, or another's read from what it shares.
 #[derive(Clone, Default)]
-pub struct Readings {
+pub struct Computer {
     pub cpu: Track,
     pub ram: Track,
     pub gpu: Track,
@@ -19,33 +52,127 @@ pub struct Readings {
     pub up: Track,
     pub ram_detail: Option<Memory>,
     pub gpu_detail: Option<Memory>,
+    /// The graphics are built into the processor (see sample::Graphics).
+    pub gpu_built_in: bool,
     pub net_detail: Option<(f64, f64)>,
+    /// The temperatures as written, and how warm they are (heat::warmth).
+    pub cpu_heat: Option<(String, f64)>,
+    pub gpu_heat: Option<(String, f64)>,
+    /// Another computer's name, as it gives it.
+    pub host: Option<String>,
+    /// The address it is listed at in Settings.
+    pub address: String,
+    /// Its drives' space and its disks' health (drives.rs).
+    pub drives: crate::drives::Drives,
+}
+
+impl Computer {
+    /// What another computer is called: the name it gives, or, until it has answered, the address it is listed at, so
+    /// that two computers not answering can be told apart (review033 F7).
+    pub fn label(&self) -> String {
+        match (&self.host, self.address.trim()) {
+            (Some(host), _) if !host.is_empty() => host.clone(),
+            (_, "") => tr("Other").into(),
+            (_, address) => address.to_string(),
+        }
+    }
+}
+
+/// A name cut to a number of characters, with an ellipsis when it was longer.
+pub fn cut(name: &str, most: usize) -> String {
+    if name.chars().count() <= most {
+        name.to_string()
+    } else {
+        name.chars().take(most - 1).chain(['\u{2026}']).collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct Readings {
+    /// This computer, then each other computer in its place in Settings.
+    pub computers: Vec<Computer>,
     pub net_top: Option<f64>,
-    pub heat: [Option<(String, f64)>; 8],
-    /// Another computer's meters, read from its web page.
-    pub rcpu: Track,
-    pub rram: Track,
-    pub rgpu: Track,
-    pub rnet: Track,
-    pub rdown: Track,
-    pub rup: Track,
-    pub remote_ram: Option<Memory>,
-    pub remote_gpu: Option<Memory>,
-    pub remote_net: Option<(f64, f64)>,
-    pub remote_host: Option<String>,
     pub processes: Option<u32>,
     pub light: bool,
     pub gaps: Vec<Gap>,
+    /// Where on the taskbar the meters go, as chosen in Settings.
+    pub spot: crate::place::Spot,
     pub modules: Modules,
     /// The meters that keep room for a temperature after the name (see place::Want).
-    pub warm: u8,
+    pub warm: u128,
     pub graphs: bool,
+    /// The meters of the computers marked "small" in Settings.
+    pub small: u128,
+    /// Every meter the panel shows: this computer's and every listed computer's, those marked "panel only" too.
+    pub everyone: Modules,
     pub seq: u64,
     pub at: Option<std::time::Instant>,
 }
 
+impl Default for Readings {
+    fn default() -> Self {
+        Readings {
+            computers: vec![Computer::default(); 1 + crate::pack::OTHERS],
+            net_top: None,
+            processes: None,
+            light: false,
+            gaps: Vec::new(),
+            spot: crate::place::Spot::default(),
+            modules: Modules::default(),
+            warm: 0,
+            graphs: true,
+            small: 0,
+            everyone: Modules::default(),
+            seq: 0,
+            at: None,
+        }
+    }
+}
+
+impl Readings {
+    pub fn of(&self, m: usize) -> &Computer {
+        &self.computers[computer(m)]
+    }
+
+    pub fn heat(&self, m: usize) -> Option<&(String, f64)> {
+        let c = self.of(m);
+        match kind(m) {
+            CPU => c.cpu_heat.as_ref(),
+            GPU => c.gpu_heat.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn track(&self, m: usize) -> &Track {
+        let c = self.of(m);
+        match kind(m) {
+            CPU => &c.cpu,
+            RAM => &c.ram,
+            GPU => &c.gpu,
+            _ => &c.net,
+        }
+    }
+}
+
+/// Where one line of meters is drawn on the canvas, in pixels: its left edge, its top and its height.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Band {
+    pub x: i32,
+    pub y: i32,
+    pub h: i32,
+}
+
+/// One line of meters: what it shows, how, and where.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Line {
+    pub want: Want,
+    pub layout: Layout,
+    pub band: Band,
+}
+
 const GRAPH_HEIGHT: i32 = 28;
-/// How strongly the panel behind a graph covers the taskbar, and the shade of the highest seconds, as in the log window.
+/// How strongly the panel behind a graph covers the taskbar, and the shade of the highest seconds, as in the log
+/// window.
 const PANEL: f32 = 0.85;
 const SHADE: f32 = 0.24;
 
@@ -73,13 +200,26 @@ fn green(light: bool) -> Rgb {
     }
 }
 
-/// Blue when cool, green when normal, red at the limit, blended between. Orange is left out: most people read it as
-/// close to danger, which a normal temperature is not.
+/// Blue when cool, green for the lower half of normal heat, bronze for the upper half, red at the limit, blended
+/// between (see heat::warmth).
+pub fn heat_color_of(warmth: f64, light: bool) -> Rgb {
+    heat_color(warmth, light)
+}
+
 fn heat_color(warmth: f64, light: bool) -> Rgb {
-    let (blue, red): (Rgb, Rgb) =
-        if light { ((0x1a, 0x5f, 0xb4), (0xc2, 0x1f, 0x2d)) } else { ((0x7c, 0xb8, 0xff), (0xff, 0x6b, 0x66)) };
-    let (from, to, part) =
-        if warmth < 0.5 { (blue, green(light), warmth * 2.0) } else { (green(light), red, warmth * 2.0 - 1.0) };
+    use crate::heat::{BRONZE, GREEN};
+    let (blue, bronze, red): (Rgb, Rgb, Rgb) = if light {
+        ((0x1a, 0x5f, 0xb4), (0x8a, 0x5a, 0x12), (0xc2, 0x1f, 0x2d))
+    } else {
+        ((0x7c, 0xb8, 0xff), (0xe0, 0xa2, 0x4e), (0xff, 0x6b, 0x66))
+    };
+    let (from, to, part) = if warmth < GREEN {
+        (blue, green(light), warmth / GREEN)
+    } else if warmth < BRONZE {
+        (green(light), bronze, (warmth - GREEN) / (BRONZE - GREEN))
+    } else {
+        (bronze, red, (warmth - BRONZE) / (1.0 - BRONZE))
+    };
     let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * part).round() as u8;
     (mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2))
 }
@@ -148,8 +288,8 @@ fn blend(dst: &mut u32, (r, g, b): Rgb, alpha: f32) {
 pub struct Painter {
     out: Canvas,
     mask: Canvas,
-    bold: HFONT,
-    small: HFONT,
+    pub bold: HFONT,
+    pub small: HFONT,
     scale: f32,
     still: Vec<u32>,
 }
@@ -185,11 +325,11 @@ impl Painter {
         (self.out.w, self.out.h)
     }
 
-    fn px(&self, v: i32) -> i32 {
+    pub fn px(&self, v: i32) -> i32 {
         (v as f32 * self.scale).round() as i32
     }
 
-    fn text(&mut self, s: &str, x: i32, y: i32, right: Option<i32>, font: HFONT, color: Rgb) -> i32 {
+    pub fn text(&mut self, s: &str, x: i32, y: i32, right: Option<i32>, font: HFONT, color: Rgb) -> i32 {
         let wide: Vec<u16> = s.encode_utf16().collect();
         self.mask.pixels().fill(0);
         let mut size = SIZE::default();
@@ -213,7 +353,27 @@ impl Painter {
         x + size.cx
     }
 
-    fn hline(&mut self, x0: i32, x1: i32, y: i32, color: Rgb, alpha: f32) {
+    /// How wide the words are in a font, in pixels.
+    pub fn text_width(&self, s: &str, font: HFONT) -> i32 {
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut size = SIZE::default();
+        unsafe {
+            let old = SelectObject(self.mask.dc, font.into());
+            let _ = GetTextExtentPoint32W(self.mask.dc, &wide, &mut size);
+            SelectObject(self.mask.dc, old);
+        }
+        size.cx
+    }
+
+    /// One pixel, blended in.
+    pub fn dot(&mut self, x: i32, y: i32, color: Rgb, alpha: f32) {
+        if (0..self.out.w).contains(&x) && (0..self.out.h).contains(&y) {
+            let w = self.out.w;
+            blend(&mut self.out.pixels()[(y * w + x) as usize], color, alpha);
+        }
+    }
+
+    pub fn hline(&mut self, x0: i32, x1: i32, y: i32, color: Rgb, alpha: f32) {
         let w = self.out.w;
         if y < 0 || y >= self.out.h {
             return;
@@ -329,101 +489,213 @@ impl Painter {
         }
     }
 
-    pub fn draw(&mut self, r: &Readings, layout: Layout, fresh: bool, glide: f32) {
-        if fresh || self.still.is_empty() {
-            self.out.pixels().fill(0x0100_0000);
-            self.draw_words(r, layout);
+    /// The meters on the taskbar: one line, the whole canvas high.
+    pub fn draw(&mut self, r: &Readings, want: Want, layout: Layout, fresh: bool, glide: f32) {
+        let band = Band { x: 0, y: 0, h: self.out.h };
+        self.draw_lines(r, &[Line { want, layout, band }], None, fresh, glide);
+    }
+
+    /// Several lines of meters, on a painted ground or on nothing (the taskbar shows through). `extra` draws more words
+    /// after the meters' own, such as the panel's names, and is kept with them between fresh readings.
+    pub fn draw_lines(&mut self, r: &Readings, lines: &[Line], ground: Option<Rgb>, fresh: bool, glide: f32) {
+        self.draw_lines_with(r, lines, ground, fresh, glide, &mut |_| {});
+    }
+
+    pub fn draw_lines_with(&mut self, r: &Readings, lines: &[Line], ground: Option<Rgb>, fresh: bool, glide: f32, extra: &mut dyn FnMut(&mut Painter)) {
+        let hot = |l: &Line| {
+            cells(l.layout, l.want).iter().any(|c| l.want.graph_of(l.layout, c.meter) && r.heat(c.meter).is_some_and(|h| h.1 >= PULSE))
+        };
+        let pulsing = lines.iter().any(hot) && animations_on();
+        if fresh || self.still.is_empty() || pulsing {
+            let back = ground.map_or(0x0100_0000, |(red, green, blue)| 0xff00_0000 | (red as u32) << 16 | (green as u32) << 8 | blue as u32);
+            self.out.pixels().fill(back);
+            for line in lines {
+                self.draw_words(r, line, if pulsing { pulse_now() } else { 0.0 });
+            }
+            extra(self);
             self.still = self.out.pixels().to_vec();
         } else {
             let still = std::mem::take(&mut self.still);
             self.out.pixels().copy_from_slice(&still);
             self.still = still;
         }
-        self.draw_graphs(r, layout, glide);
+        for line in lines {
+            self.draw_graphs(r, line, glide);
+        }
     }
 
-    fn want(r: &Readings) -> Want {
-        Want { modules: r.modules, warm: r.warm, graphs: r.graphs }
+    /// Rounds the canvas's corners and draws a thin edge around it, for a window of its own such as the panel. The
+    /// canvas is premultiplied, so a corner's pixels fade as a whole.
+    pub fn frame(&mut self, radius: i32, edge: Rgb) {
+        let (w, h) = (self.out.w, self.out.h);
+        let r = radius as f32;
+        let (half_w, half_h) = (w as f32 / 2.0, h as f32 / 2.0);
+        let pixels = self.out.pixels();
+        for y in 0..h {
+            for x in 0..w {
+                let qx = (x as f32 + 0.5 - half_w).abs() - (half_w - r);
+                let qy = (y as f32 + 0.5 - half_h).abs() - (half_h - r);
+                let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+                let i = (y * w + x) as usize;
+                // A line one pixel wide just inside the edge.
+                let line = (1.0 - (d + 1.0).abs()).clamp(0.0, 1.0);
+                if line > 0.0 {
+                    blend(&mut pixels[i], edge, line);
+                }
+                if d > -0.5 {
+                    let keep = (0.5 - d).clamp(0.0, 1.0);
+                    let v = pixels[i];
+                    let part = |shift: u32| ((((v >> shift) & 255) as f32 * keep).round() as u32) << shift;
+                    pixels[i] = part(24) | part(16) | part(8) | part(0);
+                }
+            }
+        }
     }
 
-    fn draw_words(&mut self, r: &Readings, layout: Layout) {
+    fn draw_words(&mut self, r: &Readings, line: &Line, pulse: f32) {
         let (ink, soft): (Rgb, Rgb) = if r.light {
             ((0x1a, 0x1a, 0x1a), (0x55, 0x55, 0x5c))
         } else {
             ((0xff, 0xff, 0xff), (0xbd, 0xb8, 0xc8))
         };
+        let Line { want, layout, band } = *line;
         let pct = |t: &Track| t.last().map(|v| format!("{v:.0}%"));
         let speeds = |n: Option<(f64, f64)>| (n.map(|n| format!("\u{2193} {}", fmt_rate(n.0))), n.map(|n| format!("\u{2191} {}", fmt_rate(n.1))));
-        let values = [
-            (pct(&r.cpu), None),
-            (pct(&r.ram), None),
-            (pct(&r.gpu), None),
-            speeds(r.net_detail),
-            (pct(&r.rcpu), None),
-            (pct(&r.rram), None),
-            (pct(&r.rgpu), None),
-            speeds(r.remote_net),
-        ];
         let (bold, small) = (self.bold, self.small);
-        let h = self.out.h;
         // Two lines in a 32-pixel block: a name over a value, or for Net the two speeds.
-        let first = (h - self.px(32)) / 2;
+        let first = band.y + (band.h - self.px(32)) / 2;
         let second = first + self.px(16);
-        let graphs = matches!(layout, Layout::Full(_));
-        for cell in cells(layout, Self::want(r)) {
-            let i = cell.meter;
-            let x = self.px(cell.text);
+        // On a tall taskbar a meter with a temperature has three lines: its name, the temperature, then the value.
+        let three = band.y + (band.h - self.px(42)) / 2;
+        // With other computers beside this one, each computer's meters sit on a faint tile, its name first.
+        for (k, from, to) in tiles(layout, want) {
+            let (left, right) = (band.x + self.px(from), band.x + self.px(to));
+            let (top, bottom) = (band.y + self.px(4), band.y + band.h - self.px(4));
+            self.tile((left, top, right, bottom), self.px(6), ink, if r.light { 0.07 } else { 0.10 });
+            let host = if k == 0 { own_name() } else { r.computers[k].label() };
+            let x = left + self.px(TILE_PAD);
+            match self.fit_label(&host, self.px(LABEL), bold).as_slice() {
+                [one] => {
+                    self.text(one, x, band.y + (band.h - self.px(16)) / 2, None, bold, ink);
+                }
+                [one, two, ..] => {
+                    self.text(one, x, first, None, bold, ink);
+                    self.text(two, x, second, None, bold, ink);
+                }
+                [] => {}
+            }
+        }
+        for cell in cells(layout, want) {
+            let m = cell.meter;
+            let x = band.x + self.px(cell.text);
             // A line sets another computer's meters apart from this one's.
             if let Some(at) = cell.divider {
-                let (from, to) = (self.px(6), self.out.h - self.px(6));
-                let (w, at) = (self.out.w, self.px(at));
+                let (from, to) = (band.y + self.px(6), band.y + band.h - self.px(6));
+                let (w, at) = (self.out.w, band.x + self.px(at));
                 if (0..w).contains(&at) {
-                    for y in from..to {
+                    for y in from.max(0)..to.min(self.out.h) {
                         blend(&mut self.out.pixels()[(y * w + at) as usize], soft, 1.0);
                     }
                 }
             }
-            let (value, below) = &values[i];
-            let value = value.as_deref().unwrap_or("\u{2013}");
-            if i == NET || i == crate::remote::NET {
-                self.text(value, x, first, None, small, ink);
-                self.text(below.as_deref().unwrap_or(""), x, second, None, small, ink);
+            if kind(m) == NET {
+                let (down, up) = speeds(r.of(m).net_detail);
+                self.text(down.as_deref().unwrap_or("\u{2013}"), x, first, None, small, ink);
+                self.text(up.as_deref().unwrap_or(""), x, second, None, small, ink);
                 continue;
             }
-            let after = self.text(NAMES[i], x, first, None, small, soft);
-            // The temperature follows the name, with its number and unit, so heat is never shown by colour alone.
-            if graphs {
-                if let Some((heat, warmth)) = &r.heat[i] {
-                    self.text(heat, after + self.px(5), first, None, small, heat_color(*warmth, r.light));
+            let value = pct(r.track(m));
+            let value = value.as_deref().unwrap_or("\u{2013}");
+            let graphs = want.graph_of(layout, m);
+            // The temperature, with its number and unit, so heat is never shown by colour alone.
+            let heat = r.heat(m).filter(|_| graphs).map(|(text, warmth)| {
+                let color = heat_color(*warmth, r.light);
+                (text.clone(), if *warmth >= PULSE { deepen(color, r.light, pulse) } else { color })
+            });
+            if graphs && want.tall && want.warm & (1 << m) != 0 {
+                self.text(name(m), x, three, None, small, soft);
+                if let Some((heat, color)) = heat {
+                    self.text(&heat, x, three + self.px(13), None, small, color);
                 }
+                self.text(value, x, three + self.px(26), None, bold, ink);
+                continue;
+            }
+            let after = self.text(name(m), x, first, None, small, soft);
+            if let Some((heat, color)) = heat {
+                self.text(&heat, after + self.px(5), first, None, small, color);
             }
             self.text(value, x, second, None, bold, ink);
         }
     }
 
-    fn draw_graphs(&mut self, r: &Readings, layout: Layout, glide: f32) {
-        let Layout::Full(_) = layout else { return };
-        let most = r.net.peak.unwrap_or(0.0).max(r.net_top.unwrap_or(0.0)).max(10240.0);
-        let other_most = r.rnet.peak.unwrap_or(0.0).max(10240.0);
+    /// A rounded rectangle laid over what is there, for a computer's tile. Edges are left, top, right, bottom.
+    fn tile(&mut self, (left, top, right, bottom): (i32, i32, i32, i32), radius: i32, color: Rgb, alpha: f32) {
+        let (w, h) = (self.out.w, self.out.h);
+        let r = radius as f32;
+        let (half_w, half_h) = ((right - left) as f32 / 2.0, (bottom - top) as f32 / 2.0);
+        let (mid_x, mid_y) = (left as f32 + half_w, top as f32 + half_h);
+        let pixels = self.out.pixels();
+        for y in top.max(0)..bottom.min(h) {
+            for x in left.max(0)..right.min(w) {
+                let qx = (x as f32 + 0.5 - mid_x).abs() - (half_w - r);
+                let qy = (y as f32 + 0.5 - mid_y).abs() - (half_h - r);
+                let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+                let cover = (0.5 - d).clamp(0.0, 1.0);
+                blend(&mut pixels[(y * w + x) as usize], color, alpha * cover);
+            }
+        }
+    }
+
+    /// A computer's name in a column as wide as `room`: on one line if it fits, or on two, broken after a hyphen, dot
+    /// or underscore where it can be, and cut with an ellipsis if it is longer still.
+    fn fit_label(&self, host: &str, room: i32, font: HFONT) -> Vec<String> {
+        let fits = |t: &str| self.text_width(t, font) <= room;
+        if fits(host) {
+            return vec![host.to_string()];
+        }
+        let breaks = host.char_indices().filter(|(_, c)| matches!(c, '-' | '.' | '_' | ' ')).map(|(i, c)| i + c.len_utf8());
+        for at in breaks.collect::<Vec<_>>().into_iter().rev() {
+            let (one, two) = (host[..at].trim_end(), host[at..].trim_start());
+            if !two.is_empty() && fits(one) && fits(two) {
+                return vec![one.to_string(), two.to_string()];
+            }
+        }
+        let cut = |text: &str, ending: &str| -> (String, usize) {
+            let mut end = text.len();
+            while end > 0 && !fits(&format!("{}{ending}", &text[..end])) {
+                end = text[..end].char_indices().last().map_or(0, |(i, _)| i);
+            }
+            (format!("{}{ending}", &text[..end]), end)
+        };
+        let (one, used) = cut(host, "");
+        let rest = &host[used..];
+        let two = if fits(rest) { rest.to_string() } else { cut(rest, "\u{2026}").0 };
+        vec![one, two]
+    }
+
+    fn draw_graphs(&mut self, r: &Readings, line: &Line, glide: f32) {
+        let Line { want, layout, band } = *line;
         let palette = crate::look::Palette::plain(!r.light);
         let (one, two) = (palette.series[0], palette.series[1]);
-        // Net shows download and upload as two lines, as the log window does.
-        let graphs: [(Vec<(&Track, Rgb)>, Scale); 8] = [
-            (vec![(&r.cpu, one)], Scale::Percent),
-            (vec![(&r.ram, one)], Scale::Percent),
-            (vec![(&r.gpu, one)], Scale::Percent),
-            (vec![(&r.down, one), (&r.up, two)], Scale::Rate { most, top: r.net_top }),
-            (vec![(&r.rcpu, one)], Scale::Percent),
-            (vec![(&r.rram, one)], Scale::Percent),
-            (vec![(&r.rgpu, one)], Scale::Percent),
-            (vec![(&r.rdown, one), (&r.rup, two)], Scale::Rate { most: other_most, top: None }),
-        ];
-        let h = self.px(GRAPH_HEIGHT);
-        let y = (self.out.h - h) / 2;
-        for cell in cells(layout, Self::want(r)) {
-            let (lines, scale) = &graphs[cell.meter];
-            let area = (self.px(cell.graph), y, self.px(cell.graph_width), h);
-            self.graph(lines, area, *scale, r.light, glide, r.seq);
+        let h = self.px(GRAPH_HEIGHT).min(band.h);
+        let y = band.y + (band.h - h) / 2;
+        for cell in cells(layout, want) {
+            if cell.graph_width == 0 {
+                continue;
+            }
+            let m = cell.meter;
+            let c = r.of(m);
+            let own = computer(m) == 0;
+            // Net shows download and upload as two lines, as the log window does.
+            let (lines, scale): (Vec<(&Track, Rgb)>, Scale) = if kind(m) == NET {
+                let top = if own { r.net_top } else { None };
+                let most = c.net.peak.unwrap_or(0.0).max(top.unwrap_or(0.0)).max(10240.0);
+                (vec![(&c.down, one), (&c.up, two)], Scale::Rate { most, top })
+            } else {
+                (vec![(r.track(m), one)], Scale::Percent)
+            };
+            let area = (band.x + self.px(cell.graph), y, self.px(cell.graph_width), h);
+            self.graph(&lines, area, scale, r.light, glide, r.seq);
         }
     }
 
@@ -460,6 +732,11 @@ impl Drop for Painter {
 }
 
 /// `graphics` says whether it is graphics memory rather than RAM.
+/// This computer's name, as other computers show it.
+fn own_name() -> String {
+    std::env::var("COMPUTERNAME").map(|n| crate::detail::tidy(&n).to_ascii_lowercase()).unwrap_or_else(|_| tr("This computer").into())
+}
+
 fn of(m: Memory, graphics: bool) -> String {
     let gb = |b: u64| format!("{:.1}", b as f64 / (1u64 << 30) as f64);
     let (alone, both) = if graphics {
@@ -474,53 +751,62 @@ fn of(m: Memory, graphics: bool) -> String {
 }
 
 /// What each meter's hover note says: the figures that the slim layout leaves out, in words.
-pub fn notes(r: &Readings) -> [String; 8] {
+pub fn notes(r: &Readings) -> Vec<String> {
     let pct = |t: &Track| t.last().map_or("\u{2013}".to_string(), |v| format!("{v:.0}%"));
-    let heat = |i: usize| r.heat[i].as_ref().map(|h| format!(", {}", h.0)).unwrap_or_default();
-    let line = |name: &str, t: &Track, i: usize| format!("{name} {}{}", pct(t), heat(i));
     let speeds = |n: Option<(f64, f64)>| {
         n.map_or(tr("Download and upload: no reading").into(), |n| fill("Download {0}\nUpload {1}", &[&fmt_rate(n.0), &fmt_rate(n.1)]))
     };
-    let host = r.remote_host.clone().unwrap_or_else(|| tr("The other computer").into());
-    let mut cpu = line("CPU", &r.cpu, crate::place::CPU);
-    if let Some(p) = r.processes {
-        cpu += &format!("\n{}", fill("{0} processes", &[&p]));
+    let mut found = Vec::new();
+    for (k, c) in r.computers.iter().enumerate() {
+        let line = |name: &str, t: &Track, heat: &Option<(String, f64)>| {
+            format!("{name} {}{}", pct(t), heat.as_ref().map(|h| format!(", {}", h.0)).unwrap_or_default())
+        };
+        let mut cpu = line("CPU", &c.cpu, &c.cpu_heat);
+        let mut ram = line("RAM", &c.ram, &None);
+        if let Some(m) = c.ram_detail {
+            ram += &format!("\n{}", of(m, false));
+        }
+        let mut gpu = line("GPU", &c.gpu, &c.gpu_heat);
+        if let Some(m) = c.gpu_detail {
+            gpu += &format!("\n{}", of(m, true));
+        }
+        // So that a missing temperature is not taken for a fault. Only where the processor's
+        // temperature is shown, or the note would point at nothing (review030 F2).
+        if c.gpu_built_in && c.gpu_heat.is_none() && c.cpu_heat.is_some() {
+            gpu += &format!("\n{}", tr("Built into the processor, so its heat is shown with the CPU."));
+        }
+        let mut net = speeds(c.net_detail);
+        if k == 0 {
+            if let Some(p) = r.processes {
+                cpu += &format!("\n{}", fill("{0} processes", &[&p]));
+            }
+            if let Some(top) = r.net_top {
+                net += &format!("\n{}", fill("Top speed {0}", &[&fmt_rate(top)]));
+            }
+            found.extend([cpu, ram, gpu, net]);
+        } else {
+            let host = c.label();
+            found.extend([cpu, ram, gpu, net].map(|n| format!("{host}\n{n}")));
+        }
     }
-    let mut ram = line("RAM", &r.ram, crate::place::RAM);
-    if let Some(m) = r.ram_detail {
-        ram += &format!("\n{}", of(m, false));
-    }
-    let mut gpu = line("GPU", &r.gpu, crate::place::GPU);
-    if let Some(m) = r.gpu_detail {
-        gpu += &format!("\n{}", of(m, true));
-    }
-    let mut net = speeds(r.net_detail);
-    if let Some(top) = r.net_top {
-        net += &format!("\n{}", fill("Top speed {0}", &[&fmt_rate(top)]));
-    }
-    let mut rram = line("RAM", &r.rram, crate::remote::RAM);
-    if let Some(m) = r.remote_ram {
-        rram += &format!("\n{}", of(m, false));
-    }
-    let mut rgpu = line("GPU", &r.rgpu, crate::remote::GPU);
-    if let Some(m) = r.remote_gpu {
-        rgpu += &format!("\n{}", of(m, true));
-    }
-    [
-        cpu,
-        ram,
-        gpu,
-        net,
-        format!("{host}\n{}", line("CPU", &r.rcpu, crate::remote::CPU)),
-        format!("{host}\n{rram}"),
-        format!("{host}\n{rgpu}"),
-        format!("{host}\n{}", speeds(r.remote_net)),
-    ]
+    found
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// review033 F7: a computer that has not answered is called by its address; a long name is cut with a mark.
+    #[test]
+    fn f7_a_silent_computer_is_called_by_its_address() {
+        let mut c = Computer { address: " 100.64.0.7:8770 ".into(), ..Default::default() };
+        assert_eq!(c.label(), "100.64.0.7:8770");
+        c.host = Some("nas".into());
+        assert_eq!(c.label(), "nas");
+        assert_eq!(Computer::default().label(), tr("Other"));
+        assert_eq!(cut("my-very-long-nas-name", 16), "my-very-long-na\u{2026}");
+        assert_eq!(cut("geodego", 16), "geodego");
+    }
 
     fn contrast(a: Rgb, b: Rgb) -> f64 {
         let part = |v: u8| {
@@ -532,9 +818,10 @@ mod tests {
     }
 
     #[test]
-    fn heat_runs_blue_green_red_and_stays_readable() {
+    fn heat_runs_blue_green_bronze_red_and_stays_readable() {
         assert_eq!(heat_color(0.0, false), (0x7c, 0xb8, 0xff));
-        assert_eq!(heat_color(0.5, false), green(false));
+        assert_eq!(heat_color(crate::heat::GREEN, false), green(false));
+        assert_eq!(heat_color(crate::heat::BRONZE, false), (0xe0, 0xa2, 0x4e));
         assert_eq!(heat_color(1.0, false), (0xff, 0x6b, 0x66));
         for step in 0..=20 {
             let warmth = step as f64 / 20.0;
@@ -543,52 +830,99 @@ mod tests {
         }
     }
 
+    /// At every moment of the pulse, a temperature near its limit stays at least as readable as the product asks of
+    /// every heat colour, 4.5 to 1 against the taskbar (review030 F3).
     #[test]
-    #[ignore = "writes a picture of the meters with another computer's beside them; set WIDGET_PICTURE"]
+    fn the_pulse_never_falls_below_the_contrast_floor() {
+        for light in [false, true] {
+            let back: Rgb = if light { (0xee, 0xee, 0xee) } else { (0x20, 0x20, 0x20) };
+            for step in 0..=20 {
+                let warmth = PULSE + (1.0 - PULSE) * step as f64 / 20.0;
+                let color = heat_color(warmth, light);
+                for phase in 0..=10 {
+                    let part = PULSE_DEPTH * phase as f32 / 10.0;
+                    let c = contrast(deepen(color, light, part), back);
+                    assert!(c >= 4.5 && c >= contrast(color, back) - 0.01, "light {light} warmth {warmth} phase {phase}: {c:.2}");
+                }
+            }
+            // And it moves enough to be seen.
+            assert_ne!(deepen(heat_color(1.0, light), light, PULSE_DEPTH), heat_color(1.0, light));
+        }
+    }
+
+    fn computer(cpu: f64, cpu_heat: Option<&str>, built_in: bool) -> Computer {
+        let mut c = Computer { gpu_built_in: built_in, ..Default::default() };
+        c.cpu.push(Some(cpu));
+        c.gpu.push(Some(3.0));
+        c.cpu_heat = cpu_heat.map(|t| (t.to_string(), 0.3));
+        c
+    }
+
+    /// The built-in graphics' note says its heat is shown with the CPU only when the CPU shows one (review030 F2), and
+    /// each other computer's notes carry its own name.
+    #[test]
+    fn the_built_in_note_points_only_at_a_temperature_that_is_shown() {
+        let mut r = Readings::default();
+        r.computers[0] = computer(12.0, None, true);
+        r.computers[1] = Computer { host: Some("nas".into()), ..computer(40.0, Some("51°C"), true) };
+        r.computers[3] = Computer { host: Some("geodego".into()), ..computer(5.0, None, false) };
+        let n = notes(&r);
+        assert_eq!(n.len(), crate::place::METERS);
+        let claim = "Built into the processor";
+        assert!(!n[GPU].contains(claim), "{}", n[GPU]);
+        assert!(n[4 + GPU].starts_with("nas\n") && n[4 + GPU].contains(claim), "{}", n[4 + GPU]);
+        assert!(n[4 + CPU].contains("51°C"));
+        assert!(n[12 + CPU].starts_with("geodego\nCPU 5%") && !n[12 + GPU].contains(claim));
+    }
+
+    #[test]
+    #[ignore = "writes a picture of the meters with other computers' beside them; set WIDGET_PICTURE"]
     fn widget_picture() {
         use crate::place::width;
-        let eight = Modules(0b1111_1111);
-        let warm = 1 << 0 | 1 << 2 | 1 << 4 | 1 << 6;
-        let mut r = Readings { modules: eight, warm, graphs: true, processes: Some(312), ..Default::default() };
+        let shown = Modules(0b1111 | crate::remote::bits(0) | crate::remote::gpu_bit(0) | crate::remote::bits(1));
+        let mut r = Readings { modules: shown, graphs: true, processes: Some(312), ..Default::default() };
         for i in 0..60 {
             let wave = (i as f64 / 6.0).sin();
-            r.cpu.push(Some(30.0 + 20.0 * wave));
-            r.ram.push(Some(48.0));
-            r.gpu.push(Some(10.0 + 5.0 * wave));
-            r.net.push(Some(2e6 * (1.0 + wave)));
-            r.down.push(Some(1.8e6 * (1.0 + wave)));
-            r.up.push(Some(2e5 * (1.2 - wave)));
-            r.rdown.push(Some(3e6 + 1e6 * wave));
-            r.rup.push(Some(4e5 - 1e5 * wave));
-            r.rcpu.push(Some(15.0 + 8.0 * wave));
-            r.rram.push(Some(66.0));
-            r.rgpu.push(Some(40.0 + 30.0 * wave));
-            r.rnet.push(Some(3.5e6 + 1e6 * wave));
+            for (k, c) in r.computers.iter_mut().enumerate().take(3) {
+                let lift = k as f64 * 15.0;
+                c.cpu.push(Some(30.0 + lift + 20.0 * wave));
+                c.ram.push(Some(48.0 + lift));
+                c.gpu.push(Some(10.0 + lift + 5.0 * wave));
+                c.net.push(Some(2e6 * (1.0 + wave)));
+                c.down.push(Some(1.8e6 * (1.0 + wave)));
+                c.up.push(Some(2e5 * (1.2 - wave)));
+            }
         }
-        r.ram_detail = Some(Memory { used: 15 << 30, total: 32 << 30 });
-        r.gpu_detail = Some(Memory { used: 2 << 30, total: 8 << 30 });
-        r.net_detail = Some((1.6e6, 2.4e5));
-        r.remote_ram = Some(Memory { used: 11 << 30, total: 16 << 30 });
-        r.remote_net = Some((3.2e6, 4.4e5));
-        r.remote_host = Some(std::env::var("WIDGET_HOST").unwrap_or("home-server".into()));
-        r.heat[0] = Some(("62°C".into(), 0.3));
-        r.heat[2] = Some(("58°C".into(), 0.5));
-        r.heat[crate::remote::CPU] = Some(("65°C".into(), 0.35));
-        r.heat[crate::remote::GPU] = Some(("88°C".into(), 0.9));
+        for (k, c) in r.computers.iter_mut().enumerate().take(3) {
+            c.ram_detail = Some(Memory { used: 15 << 30, total: 32 << 30 });
+            c.net_detail = Some((1.6e6, 2.4e5));
+            c.cpu_heat = Some((format!("{}°C", 60 + k * 14), 0.3 + k as f64 * 0.3));
+        }
+        r.computers[0].gpu_detail = Some(Memory { used: 2 << 30, total: 8 << 30 });
+        r.computers[0].gpu_heat = Some(("58°C".into(), 0.5));
+        r.computers[1].host = Some(std::env::var("WIDGET_HOST").unwrap_or("home-server".into()));
+        r.computers[1].gpu_heat = Some(("88°C".into(), 0.9));
+        r.computers[2].host = Some("geodego".into());
+        // As the meters decide it: every meter that has a temperature shows it.
+        let warm = (0..crate::METERS).filter(|m| r.heat(*m).is_some()).fold(0, |w, m| w | 1 << m);
+        r.warm = warm;
         r.seq = 61;
-        let want = Want { modules: eight, warm, graphs: true };
-        let layouts = [Layout::Full(crate::place::GRAPH_MOST), Layout::Full(16), Layout::Compact];
-        let w = layouts.iter().map(|l| width(*l, want)).max().unwrap();
+        let tall = std::env::var("WIDGET_SHORT").is_err();
+        let small = crate::remote::bits(1);
+        let want = Want { warm, tall, small, named: std::env::var("WIDGET_PLAIN").is_err(), ..Want::of(shown) };
+        let short = Want { short: small, ..want };
+        let layouts = [(Layout::Full(crate::place::GRAPH_MOST), want), (Layout::Full(crate::place::GRAPH_MOST), short), (Layout::Full(16), want), (Layout::Compact, want)];
+        let w = layouts.iter().map(|(l, w)| width(*l, *w)).max().unwrap();
         // WIDGET_SCALE 2 draws the picture at twice the size, as a 200% screen shows it.
         let scale: f32 = std::env::var("WIDGET_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
-        let (w, h) = ((w as f32 * scale).round() as i32, (48.0 * scale).round() as i32);
+        let (w, h) = ((w as f32 * scale).round() as i32, ((if tall { 48.0 } else { 40.0 }) * scale).round() as i32);
         let mut rows = Vec::new();
         for light in [false, true] {
             r.light = light;
             let paper: u32 = if light { 0xeeeeee } else { 0x202020 };
-            for layout in layouts {
+            for (layout, want) in layouts {
                 let mut p = unsafe { Painter::new(w, h, scale) }.unwrap();
-                p.draw(&r, layout, true, 1.0);
+                p.draw(&r, want, layout, true, 1.0);
                 // Blend the premultiplied picture onto the taskbar's colour.
                 for v in p.out.pixels().iter() {
                     let a = (v >> 24) as f32 / 255.0;
@@ -600,7 +934,7 @@ mod tests {
         for n in notes(&r) {
             println!("{n}\n--");
         }
-        let mut file = format!("P6 {w} {} 255\n", h * 6).into_bytes();
+        let mut file = format!("P6 {w} {} 255\n", h * 8).into_bytes();
         file.extend(rows);
         std::fs::write(std::env::var("WIDGET_PICTURE").unwrap(), file).unwrap();
     }
@@ -631,17 +965,20 @@ mod tests {
     /// The widest words each column has to hold, measured in the meters' own fonts at 100%.
     #[test]
     fn the_words_fit_their_columns() {
-        use crate::place::{TEXT, WARM_TEXT};
+        use crate::place::{text_of, WARM_TEXT};
         let mut p = unsafe { Painter::new(400, 48, 1.0) }.unwrap();
         let (bold, small) = (p.bold, p.small);
         let mut wide = |s: &str, font: HFONT| p.text(s, 0, 0, None, font, (255, 255, 255));
         let name_and_heat = ["CPU", "GPU"].iter().map(|n| wide(n, small) + 5 + wide("188°F", small)).max().unwrap();
         assert!(name_and_heat <= WARM_TEXT, "name and temperature {name_and_heat}");
+        // On a line of its own, the widest temperature fits the plain column.
+        let heat = wide("188°F", small);
+        assert!(heat <= text_of(0), "temperature alone {heat}");
         let value = wide("100%", bold);
-        assert!(value <= TEXT[0], "value {value}");
+        assert!(value <= text_of(0), "value {value}");
         for speed in ["\u{2193} 999 KB/s", "\u{2191} 999 MB/s", "\u{2193} 9.9 GB/s"] {
             let w = wide(speed, small);
-            assert!(w <= TEXT[NET], "{speed} is {w}");
+            assert!(w <= text_of(NET), "{speed} is {w}");
         }
     }
 

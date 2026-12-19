@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-system-hud"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "CPU, RAM, GPU and network meters on the Windows 11 taskbar, and a headless logger for Linux"
 license = "MIT"
@@ -16,6 +16,7 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_DXCore",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",

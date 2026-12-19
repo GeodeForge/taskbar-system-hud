@@ -173,6 +173,7 @@ fn serve() {
     log::tell(log::Message::Net(true));
     let shared = web::Shared::new(home.join("Logs"));
     web::start(shared.clone());
+    crate::drives::start();
     let mut sampler = sample::Sampler::new();
     let mut next = Instant::now();
     let mut reloaded = Instant::now();

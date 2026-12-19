@@ -43,12 +43,13 @@ impl Counters {
         }
         let load = busiest_engine(&values(self.engines)?);
         let busiest = self.busiest_adapter()?;
+        let built_in = busiest.as_ref().and_then(|(name, _)| self.capacities.iter().find(|c| name.starts_with(&c.luid))).is_some_and(|c| c.built_in);
         let memory = busiest.map_or(Memory { used: 0, total: 0 }, |(name, (own, borrowed))| {
             let capacity = self.capacities.iter().find(|c| name.starts_with(&c.luid));
             in_use(own as u64, borrowed as u64, capacity.map(|c| (c.own, c.borrowed)))
         });
         let heat = crate::heat::graphics();
-        Some(Graphics { load, memory, celsius: heat.map(|h| h.0), limit: heat.and_then(|h| h.1) })
+        Some(Graphics { load, memory, celsius: heat.map(|h| h.0), limit: heat.and_then(|h| h.1), built_in })
     }
 
     /// The chip with the most memory in use, which is the one that the meter measures.
@@ -149,10 +150,13 @@ mod tests {
     #[ignore = "reads this machine; run with --ignored --nocapture"]
     fn live_counters() {
         let c = Counters::open().unwrap();
+        for cap in &c.capacities {
+            println!("adapter {:?} own {} MiB built in {}", cap.name, cap.own >> 20, cap.built_in);
+        }
         for _ in 0..4 {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let g = c.read().unwrap();
-            println!("counters {:.1}% {} of {} MiB {:?} C limit {:?}", g.load, g.memory.used >> 20, g.memory.total >> 20, g.celsius, g.limit);
+            println!("counters {:.1}% {} of {} MiB {:?} C limit {:?} built in {}", g.load, g.memory.used >> 20, g.memory.total >> 20, g.celsius, g.limit, g.built_in);
         }
     }
 }

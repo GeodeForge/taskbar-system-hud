@@ -27,6 +27,8 @@ type Name = windows::core::PCWSTR;
 type Name = &'static str;
 
 #[cfg(windows)]
+mod alert;
+#[cfg(windows)]
 mod amd;
 #[cfg(windows)]
 mod band;
@@ -41,6 +43,7 @@ mod counters;
 #[cfg(windows)]
 mod csv;
 mod dates;
+mod drives;
 mod lang;
 #[cfg_attr(unix, path = "linux/detail.rs")]
 mod detail;
@@ -57,10 +60,15 @@ mod pack;
 #[cfg(windows)]
 mod paint;
 #[cfg(windows)]
+mod panel;
+#[cfg(windows)]
 mod place;
 #[cfg(windows)]
 mod remote;
 mod report;
+mod serve;
+#[cfg(windows)]
+mod share;
 #[cfg(windows)]
 mod sample;
 #[cfg(windows)]

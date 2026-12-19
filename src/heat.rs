@@ -51,15 +51,22 @@ pub fn sane_limit(celsius: f64) -> Option<f64> {
     (70.0..=125.0).contains(&celsius).then_some(celsius)
 }
 
-/// How warm a reading is for its part, from 0 (cool, shown blue) through 0.5 (normal, green) to 1 (at its limit,
-/// red): cool at 50 degrees or more below the limit, normal from 40 to 20 below, and at the limit 3 below it,
-/// blended between.
+/// Where green and bronze sit on the scale from cool (0) to the limit (1).
+pub const GREEN: f64 = 0.4;
+pub const BRONZE: f64 = 0.6;
+
+/// How warm a reading is for its part, from 0 (cool, shown blue) through GREEN (the lower half of normal heat) and
+/// BRONZE (the upper half) to 1 (at its limit, red): cool at 50 degrees or more below the limit, green from 40 to 32
+/// below, bronze from 28 to 20 below, and at the limit 3 below it, blended between.
 pub fn warmth(celsius: f64, limit: Option<f64>) -> f64 {
     let left = limit.unwrap_or(USUAL_LIMIT) - celsius;
+    // Blue, then green for the lower half of normal heat and bronze for the upper half, then red.
     let warmth = match left {
-        l if l > 40.0 => (50.0 - l) / 20.0,
-        l if l >= 20.0 => 0.5,
-        l => 0.5 + (20.0 - l) / 34.0,
+        l if l > 40.0 => ((50.0 - l) / 10.0).max(0.0) * GREEN,
+        l if l > 32.0 => GREEN,
+        l if l > 28.0 => GREEN + (32.0 - l) / 4.0 * (BRONZE - GREEN),
+        l if l >= 20.0 => BRONZE,
+        l => BRONZE + (20.0 - l) / 17.0 * (1.0 - BRONZE),
     };
     warmth.clamp(0.0, 1.0)
 }
@@ -175,10 +182,35 @@ pub struct Capacity {
     pub own: u64,
     pub borrowed: u64,
     pub name: Option<String>,
+    /// Windows says the chip is built into the processor. Its own memory says nothing about that: some processors set
+    /// aside tens of gigabytes for their graphics.
+    pub built_in: bool,
+}
+
+/// The adapters that Windows marks as built into the processor, by their identifier (LUID).
+fn built_in_adapters() -> Vec<(i32, u32)> {
+    use windows::Win32::Foundation::LUID;
+    use windows::Win32::Graphics::DXCore::*;
+    let mut found = Vec::new();
+    unsafe {
+        let Ok(factory) = DXCoreCreateAdapterFactory::<IDXCoreAdapterFactory>() else { return found };
+        let Ok(list) = factory.CreateAdapterList::<IDXCoreAdapterList>(&[DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS]) else { return found };
+        for i in 0..list.GetAdapterCount() {
+            let Ok(adapter) = list.GetAdapter::<IDXCoreAdapter>(i) else { continue };
+            let (mut luid, mut integrated) = (LUID::default(), 0u8);
+            let asked = adapter.GetProperty(InstanceLuid, size_of::<LUID>(), &mut luid as *mut _ as *mut _).is_ok()
+                && adapter.GetProperty(IsIntegrated, 1, &mut integrated as *mut _ as *mut _).is_ok();
+            if asked && integrated != 0 {
+                found.push((luid.HighPart, luid.LowPart));
+            }
+        }
+    }
+    found
 }
 
 pub fn capacities() -> Vec<Capacity> {
     let mut found = Vec::new();
+    let built_in = built_in_adapters();
     each_adapter(|adapter| {
         if let Some(size) = ask::<D3DKMT_SEGMENTSIZEINFO>(adapter, KMTQAITYPE_GETSEGMENTSIZE) {
             let luid = adapter.AdapterLuid;
@@ -188,6 +220,7 @@ pub fn capacities() -> Vec<Capacity> {
                 own: size.DedicatedVideoMemorySize,
                 borrowed: size.DedicatedSystemMemorySize + size.SharedSystemMemorySize,
                 name: about.map(|a| until_zero(&a.AdapterString)).filter(|n| !n.is_empty()),
+                built_in: built_in.contains(&(luid.HighPart, luid.LowPart)),
             });
         }
     });
@@ -235,10 +268,12 @@ mod tests {
     fn warmth_follows_the_distance_to_the_limit() {
         assert_eq!(warmth(40.0, Some(95.0)), 0.0);
         assert_eq!(warmth(45.0, Some(95.0)), 0.0);
-        assert_eq!(warmth(50.0, Some(95.0)), 0.25);
-        assert_eq!((warmth(55.0, Some(95.0)), warmth(75.0, Some(95.0))), (0.5, 0.5));
+        assert_eq!(warmth(50.0, Some(95.0)), GREEN / 2.0);
+        // Green from 55 to 63, then bronze by 67 until 75, against a limit of 95.
+        assert_eq!((warmth(55.0, Some(95.0)), warmth(63.0, Some(95.0))), (GREEN, GREEN));
+        assert_eq!((warmth(67.0, Some(95.0)), warmth(75.0, Some(95.0))), (BRONZE, BRONZE));
         assert_eq!(warmth(92.0, Some(95.0)), 1.0);
-        assert_eq!(warmth(65.0, None), 0.5);
+        assert_eq!(warmth(60.0, None), GREEN);
         assert!(warmth(85.0, Some(105.0)) < warmth(85.0, Some(95.0)));
         assert!((1..120).all(|c| warmth(c as f64, None) <= warmth(c as f64 + 1.0, None)));
         assert_eq!((sane_limit(0.0), sane_limit(95.0)), (None, Some(95.0)));

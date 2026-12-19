@@ -112,6 +112,15 @@ pub unsafe fn paint(dc: HDC, area: &RECT, look: &Look) {
             .find(|parts| width(parts) <= room)
             .unwrap_or_else(|| all[1..2].to_vec());
         let mut x = area.left + (area.right - area.left - width(&shown)) / 2;
+        // With all three, the cluster sits in the very middle, over the gap between a window's two columns, and the
+        // words
+        // either side of it.
+        if let [words, cluster, strap] = shown[..] {
+            let side = words.width.max(strap.width) + gap;
+            if 2 * side + cluster.width <= room {
+                x = area.left + (area.right - area.left - cluster.width) / 2 - gap - words.width;
+            }
+        }
         let middle = area.top + look.px(HEIGHT) / 2 + look.px(2);
         for p in shown {
             blend(dc, x, middle - p.height / 2, p);

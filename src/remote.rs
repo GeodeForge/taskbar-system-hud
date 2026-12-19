@@ -1,4 +1,5 @@
-//! Another computer's meters, read once a second from the web page that Taskbar System HUD for Linux serves, and
+//! Another computer's meters, read once a second from the web page that Taskbar System HUD for Linux serves, or from
+//! the figures another Windows computer shares (share.rs), and
 //! shown beside this computer's own. Only its /now address is read; nothing is sent but the request: no Windows
 //! sign-in, no cookies, and no redirect is followed.
 
@@ -11,18 +12,118 @@ use windows::Data::Json::JsonObject;
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::System::Registry::*;
 
+/// The 0.2.0 setting: one address. It is read once as the first of the list, and still written with the first address,
+/// so that going back to 0.2.0 keeps it.
 pub const ADDRESS: Name = name!("RemoteAddress");
-/// The meters' positions for the other computer: its CPU, RAM, GPU and Net. Its GPU shows only once it has
+/// One line for each other computer: its address, then `|` and how it is shown, such as 100.64.0.5:8770|graphs.
+pub const ADDRESSES: Name = name!("RemoteAddresses");
+/// How this computer's own meters are shown, in the same words as another's: graphs, small or panel.
+pub const OWN_SHOW: Name = name!("OwnShow");
+/// Where on the taskbar the meters go (place::Spot).
+pub const SPOT: Name = name!("MeterSpot");
+/// How many other computers the meters can show.
+pub const MOST: usize = crate::pack::OTHERS;
+/// Each computer's four meters: CPU, RAM, GPU and Net, in place::Modules from 4 + 4k. Its GPU shows only once it has
 /// reported one.
-pub const CPU: usize = 4;
-pub const RAM: usize = 5;
-pub const GPU: usize = 6;
-pub const NET: usize = 7;
-pub const BITS: u8 = 1 << CPU | 1 << RAM | 1 << NET;
+pub const fn first_meter(k: usize) -> usize {
+    4 + 4 * k
+}
+pub const fn bits(k: usize) -> u128 {
+    0b1011 << first_meter(k)
+}
+pub const fn gpu_bit(k: usize) -> u128 {
+    1 << (first_meter(k) + 2)
+}
 const LONGEST: usize = 64 * 1024;
 /// After this long without an answer the other computer's figures show as missing.
 pub const STALE: Duration = Duration::from_secs(5);
 const LONGEST_ADDRESS: usize = 100;
+
+/// Where a computer's meters are shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Show {
+    /// On the taskbar with graphs, which they keep longest when room runs out, and in the panel.
+    #[default]
+    Graphs,
+    /// On the taskbar without graphs, and in the panel.
+    Small,
+    /// Only in the panel.
+    Panel,
+}
+
+impl Show {
+    pub const ALL: [(Show, &'static str); 3] =
+        [(Show::Graphs, texts!("taskbar graphs")), (Show::Small, texts!("small taskbar")), (Show::Panel, texts!("panel only"))];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Show::Graphs => "graphs",
+            Show::Small => "small",
+            Show::Panel => "panel",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Show {
+        match word.trim() {
+            "small" => Show::Small,
+            "panel" => Show::Panel,
+            _ => Show::Graphs,
+        }
+    }
+}
+
+/// One other computer, as listed in Settings.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Wanted {
+    pub address: String,
+    pub show: Show,
+}
+
+/// The list as saved: one line for each computer, empty places kept so each computer keeps its place in the log.
+pub fn decode(text: &str) -> [Wanted; MOST] {
+    let mut list: [Wanted; MOST] = Default::default();
+    for (place, line) in list.iter_mut().zip(text.split('\n')) {
+        let (address, show) = line.split_once('|').unwrap_or((line, ""));
+        *place = Wanted { address: address.trim().to_string(), show: Show::from_word(show) };
+    }
+    list
+}
+
+pub fn encode(list: &[Wanted]) -> String {
+    let lines: Vec<String> = list.iter().take(MOST).map(|w| format!("{}|{}", w.address.trim(), w.show.word())).collect();
+    lines.join("\n")
+}
+
+/// How this computer's meters are shown; with graphs, until it is set.
+pub fn own_show() -> Show {
+    Show::from_word(&read_text(OWN_SHOW))
+}
+
+pub fn save_own_show(show: Show) -> bool {
+    save_text(OWN_SHOW, show.word())
+}
+
+/// Where on the taskbar the meters go; at the left, as before the choice, until it is set.
+pub fn spot() -> crate::place::Spot {
+    crate::place::Spot::from_word(&read_text(SPOT))
+}
+
+pub fn save_spot(spot: crate::place::Spot) -> bool {
+    save_text(SPOT, spot.word())
+}
+
+/// The other computers listed in Settings, in their places.
+pub fn saved() -> [Wanted; MOST] {
+    match read_long_text(ADDRESSES) {
+        Some(text) => decode(&text),
+        None => decode(&read_text(ADDRESS)),
+    }
+}
+
+pub fn save(list: &[Wanted]) -> bool {
+    let first = list.iter().map(|w| w.address.trim()).find(|a| !a.is_empty()).unwrap_or("");
+    save_text(ADDRESSES, &encode(list)) && save_text(ADDRESS, first)
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reading {
@@ -36,23 +137,47 @@ pub struct Reading {
     pub gpu_used: Option<f64>,
     pub gpu_total: Option<f64>,
     pub gpu_heat: Option<f64>,
+    /// The other computer says its graphics are built into its processor.
+    pub gpu_built_in: bool,
     pub down: Option<f64>,
     pub up: Option<f64>,
+    /// How many processes it runs, from 0.3.0 on; none from an older computer.
+    pub processes: Option<f64>,
+    /// Its drives' space and its disks' health, from 0.3.0 on; empty from an older computer.
+    pub drives: crate::drives::Drives,
 }
 
-static LATEST: Mutex<Option<(Reading, Instant)>> = Mutex::new(None);
+/// Each place's last reading, when it came and the address it came from.
+static LATEST: Mutex<[Option<(Reading, Instant, (String, u16))>; MOST]> = Mutex::new([const { None }; MOST]);
 
-/// The other computer's latest figures, if they are fresh.
-pub fn latest() -> Option<Reading> {
-    LATEST.lock().unwrap().as_ref().filter(|(_, at)| at.elapsed() < STALE).map(|r| r.0.clone())
+/// Other computer `k`'s latest figures, if they are fresh.
+/// The last reading of place k, if it is recent and came from the address now in Settings. For the two seconds before
+/// the place's thread sees a changed address, the old computer's reading is not taken for the new one's, so a notice
+/// never names the old computer as silent at the new address (review034 F4).
+pub fn latest(k: usize, address: &str) -> Option<Reading> {
+    let wanted = parse(address)?;
+    LATEST.lock().unwrap().get(k)?.as_ref().filter(|(_, at, from)| at.elapsed() < STALE && *from == wanted).map(|r| r.0.clone())
 }
 
-/// The address saved in Settings, as written there.
-pub fn saved() -> String {
+/// A longer piece of text, such as the list of addresses, or None if it has never been saved.
+fn read_long_text(name: Name) -> Option<String> {
+    let mut text = vec![0u16; 2048];
+    let mut size = (text.len() * 2) as u32;
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, name, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as *mut _), Some(&mut size))
+    };
+    if read.is_err() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1).min(text.len())]).to_string())
+}
+
+/// A piece of text saved under the program's own key, such as an address.
+pub fn read_text(name: Name) -> String {
     let mut text = [0u16; 256];
     let mut size = size_of_val(&text) as u32;
     let read = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, ADDRESS, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as *mut _), Some(&mut size))
+        RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, name, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as *mut _), Some(&mut size))
     };
     if read.is_err() {
         return String::new();
@@ -60,10 +185,10 @@ pub fn saved() -> String {
     String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1).min(text.len())]).trim().to_string()
 }
 
-pub fn save(address: &str) -> bool {
-    let wide: Vec<u16> = address.trim().encode_utf16().chain([0]).collect();
+pub fn save_text(name: Name, text: &str) -> bool {
+    let wide: Vec<u16> = text.trim().encode_utf16().chain([0]).collect();
     unsafe {
-        RegSetKeyValueW(HKEY_CURRENT_USER, OWN_KEY, ADDRESS, REG_SZ.0, Some(wide.as_ptr() as *const _), (wide.len() * 2) as u32)
+        RegSetKeyValueW(HKEY_CURRENT_USER, OWN_KEY, name, REG_SZ.0, Some(wide.as_ptr() as *const _), (wide.len() * 2) as u32)
             .is_ok()
     }
 }
@@ -188,38 +313,85 @@ pub fn read(body: &[u8]) -> Option<Reading> {
         gpu_used: number("gpuUsed", 1e15),
         gpu_total: number("gpuTotal", 1e15),
         gpu_heat: number("gpuHeat", 200.0),
+        gpu_built_in: object.GetNamedBoolean(&HSTRING::from("gpuBuiltIn")).unwrap_or(false),
         down: number("down", 1e12),
         up: number("up", 1e12),
+        processes: number("processes", 1e7),
+        drives: drives_of(&object),
     })
 }
 
-/// Reads the other computer once a second while an address is saved. A new address is taken up within seconds.
-pub fn start() {
-    std::thread::spawn(|| {
-        let mut checked = Instant::now() - Duration::from_secs(60);
-        let mut address = None;
-        loop {
-            if checked.elapsed() >= Duration::from_secs(5) {
-                address = parse(&saved());
-                checked = Instant::now();
+/// The drives and disks another computer shares, as far as they make sense: a name, a size of at most an exabyte and
+/// no more free than there is, and a health word it knows.
+fn drives_of(object: &JsonObject) -> crate::drives::Drives {
+    use crate::drives::{tidy, Disk, Drive, Drives, Health, MOST};
+    let list = |name: &str| object.GetNamedArray(&HSTRING::from(name)).ok();
+    let mut found = Drives::default();
+    let field = |o: &JsonObject, name: &str| o.GetNamedString(&HSTRING::from(name)).ok().map(|t| tidy(&t.to_string()));
+    let size = |o: &JsonObject, name: &str| o.GetNamedNumber(&HSTRING::from(name)).ok().filter(|v| v.is_finite() && (0.0..=1e18).contains(v));
+    if let Some(drives) = list("drives") {
+        for i in 0..drives.Size().unwrap_or(0).min(MOST as u32) {
+            let Ok(o) = drives.GetObjectAt(i) else { continue };
+            if let (Some(name), Some(total), Some(free)) = (field(&o, "name"), size(&o, "total"), size(&o, "free")) {
+                if free <= total && !name.is_empty() {
+                    found.drives.push(Drive { name, total: total as u64, free: free as u64 });
+                }
             }
-            let began = Instant::now();
-            match &address {
-                Some((host, port)) => {
+        }
+    }
+    if let Some(disks) = list("disks") {
+        for i in 0..disks.Size().unwrap_or(0).min(MOST as u32) {
+            let Ok(o) = disks.GetObjectAt(i) else { continue };
+            let health = o.GetNamedString(&HSTRING::from("health")).ok().and_then(|h| Health::from_word(&h.to_string()));
+            if let (Some(name), Some(health)) = (field(&o, "name"), health) {
+                found.disks.push(Disk { name, health });
+            }
+        }
+    }
+    found
+}
+
+/// Reads each other computer once a second while its address is saved, each on a thread of its own, so a computer
+/// that does not answer does not hold up the others. A new address is taken up within seconds.
+pub fn start() {
+    for k in 0..MOST {
+        std::thread::spawn(move || {
+            let mut checked = Instant::now() - Duration::from_secs(60);
+            let mut address = None;
+            loop {
+                if checked.elapsed() >= Duration::from_secs(2) {
+                    let now = parse(&saved()[k].address);
+                    if now != address {
+                        LATEST.lock().unwrap()[k] = None;
+                        address = now;
+                    }
+                    checked = Instant::now();
+                }
+                let began = Instant::now();
+                if let Some((host, port)) = &address {
                     if let Some(reading) = fetch(host, *port).as_deref().and_then(read) {
-                        *LATEST.lock().unwrap() = Some((reading, Instant::now()));
+                        LATEST.lock().unwrap()[k] = Some((reading, Instant::now(), (host.clone(), *port)));
                     }
                 }
-                None => *LATEST.lock().unwrap() = None,
+                std::thread::sleep(Duration::from_secs(1).saturating_sub(began.elapsed()));
             }
-            std::thread::sleep(Duration::from_secs(1).saturating_sub(began.elapsed()));
-        }
-    });
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f4_a_reading_from_the_old_address_is_not_taken_for_the_new_one() {
+        let k = MOST - 1;
+        LATEST.lock().unwrap()[k] = Some((Reading { host: "old".into(), ..Default::default() }, Instant::now(), ("100.64.0.5".into(), 8770)));
+        assert_eq!(latest(k, "100.64.0.5:8770").map(|r| r.host), Some("old".into()));
+        assert!(latest(k, "100.64.0.9:8770").is_none());
+        assert!(latest(k, "").is_none());
+        LATEST.lock().unwrap()[k] = None;
+    }
 
     #[test]
     fn addresses_are_read_the_ways_people_write_them() {
@@ -229,6 +401,24 @@ mod tests {
         for wrong in ["", "nas.local", "nas:0", "nas:99999", "a b:80", "nas:80/x", "https://nas:443", "user@nas:80"] {
             assert_eq!(parse(wrong), None, "{wrong}");
         }
+    }
+
+    /// The list keeps each computer's place and choice, reads what 0.2.0 saved, and is written back the same.
+    #[test]
+    fn the_list_of_computers_keeps_places_and_choices() {
+        let list = decode("100.64.0.5:8770|graphs\n|small\nnas.local:8770|panel\ngeodego:8770|small");
+        assert_eq!(list[0], Wanted { address: "100.64.0.5:8770".into(), show: Show::Graphs });
+        assert_eq!(list[1], Wanted { address: "".into(), show: Show::Small });
+        assert_eq!((list[2].show, list[3].show), (Show::Panel, Show::Small));
+        assert_eq!(decode(&encode(&list)), list);
+        // 0.2.0's one address, with no choice, is the first, with graphs.
+        let old = decode("nas:8770");
+        assert_eq!(old[0], Wanted { address: "nas:8770".into(), show: Show::Graphs });
+        assert!(old[1..].iter().all(|w| w.address.is_empty()));
+        // A fifth line is not kept, and a word it does not know means graphs.
+        assert_eq!(decode("a:1\nb:1\nc:1\nd:1\ne:1").len(), MOST);
+        assert_eq!(decode("a:1|bigger")[0].show, Show::Graphs);
+        assert_eq!((bits(0), gpu_bit(0), bits(3)), (0b1011 << 4, 1 << 6, 0b1011 << 16));
     }
 
     #[test]

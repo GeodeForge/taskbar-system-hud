@@ -48,6 +48,21 @@ pub struct Second {
     pub top: Option<f64>,
     /// How many processes were running.
     pub processes: Option<f64>,
+    /// The other computers' figures, while their meters are shown (see remote.rs), in the order of Settings.
+    pub other: [Other; OTHERS],
+}
+
+/// What another computer reported in the same second.
+#[derive(Clone, Copy, Default)]
+pub struct Other {
+    pub cpu: Option<f64>,
+    pub cpu_heat: Option<f64>,
+    pub ram: Option<f64>,
+    pub gpu: Option<f64>,
+    pub gpu_heat: Option<f64>,
+    pub down: Option<f64>,
+    pub up: Option<f64>,
+    pub processes: Option<f64>,
 }
 
 pub enum Message {
@@ -55,6 +70,8 @@ pub enum Message {
     Gpu(Option<String>),
     /// Whether the Net meter is on, so that its connection belongs in the log.
     Net(bool),
+    /// The name of other computer `k`, whose figures follow, or none when that place shows no computer.
+    Other(usize, Option<String>),
     Choices,
 }
 
@@ -141,11 +158,13 @@ struct Keeper {
     again: i64,
     /// See `tidy`.
     ending: Option<i64>,
+    /// An other computer's new name, kept back until the row in hand is written: that row is the old computer's.
+    named: [Option<Option<String>>; OTHERS],
 }
 
 impl Keeper {
     fn new(trust: Trust) -> Keeper {
-        Keeper { trust, log: Log::default(), gathered: Gathered::default(), tidied: None, again: 0, ending: None }
+        Keeper { trust, log: Log::default(), gathered: Gathered::default(), tidied: None, again: 0, ending: None, named: Default::default() }
     }
 
     fn take(&mut self, folder: &Path, message: Option<Message>, now: i64, trusted: Duration, choices: &Choices) {
@@ -154,12 +173,20 @@ impl Keeper {
                 if let Some((at, row)) = self.gathered.add(&second) {
                     self.log.add(folder, at, &row);
                 }
+                self.take_names();
             }
             Some(Message::Second(_)) => {
                 self.gathered = Gathered::default();
                 self.log.writer = None;
+                self.take_names();
             }
-            Some(Message::Gpu(name)) => self.log.known[About::Gpu as usize] = name.map(|n| detail::tidy(&n)),
+            Some(Message::Gpu(name)) => self.log.known[About::Gpu.index()] = name.map(|n| detail::tidy(&n)),
+            Some(Message::Other(k, name)) => {
+                if let Some(place) = self.named.get_mut(k) {
+                    *place = Some(name);
+                }
+                return;
+            }
             // The second that belongs to it follows at once, and may still complete a row of the day before.
             Some(Message::Net(on)) => {
                 self.log.net = on;
@@ -183,25 +210,36 @@ impl Keeper {
     }
 }
 
+impl Keeper {
+    /// The other computers' names from now on, once the row of the seconds before them is written.
+    fn take_names(&mut self) {
+        for (k, name) in self.named.iter_mut().enumerate() {
+            if let Some(name) = name.take() {
+                self.log.known[About::Other(k as u8).index()] = name;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Log {
     writer: Option<Writer>,
-    known: [Option<String>; About::ALL.len()],
+    known: [Option<String>; About::COUNT],
     net: bool,
     net_next: i64,
 }
 
 impl Log {
     fn add(&mut self, folder: &Path, at: i64, row: &Row) {
-        if self.known[About::Cpu as usize].is_none() {
-            self.known[About::Cpu as usize] = detail::processor();
-            self.known[About::Ram as usize] = detail::memory();
+        if self.known[About::Cpu.index()].is_none() {
+            self.known[About::Cpu.index()] = detail::processor();
+            self.known[About::Ram.index()] = detail::memory();
         }
         if !self.net {
-            self.known[About::Net as usize] = None;
+            self.known[About::Net.index()] = None;
             self.net_next = 0;
         } else if at >= self.net_next || at + LOOK_AT_NET < self.net_next {
-            self.known[About::Net as usize] = detail::connection(choices::now().names);
+            self.known[About::Net.index()] = detail::connection(choices::now().names);
             self.net_next = at + LOOK_AT_NET;
         }
         let day = day_of(at);
@@ -258,20 +296,31 @@ fn row_of(seconds: &[Second]) -> Row {
     (row[UP], row[UP_MOST]) = column(&|s| s.net.map(|n| n.1), from_rate);
     row[TOP] = column(&|s| s.top, from_rate).1;
     row[PROCESSES] = column(&|s| s.processes, from_count).0;
+    for k in 0..OTHERS {
+        let at = |c| other_column(k, c);
+        (row[at(O_CPU)], row[at(O_CPU_MOST)]) = column(&|s| s.other[k].cpu, from_whole_percent);
+        row[at(O_CPU_HEAT)] = column(&|s| s.other[k].cpu_heat, from_celsius).0;
+        row[at(O_RAM)] = column(&|s| s.other[k].ram, from_percent).0;
+        (row[at(O_GPU)], row[at(O_GPU_MOST)]) = column(&|s| s.other[k].gpu, from_whole_percent);
+        row[at(O_GPU_HEAT)] = column(&|s| s.other[k].gpu_heat, from_celsius).0;
+        row[at(O_DOWN)] = column(&|s| s.other[k].down, from_rate).0;
+        row[at(O_UP)] = column(&|s| s.other[k].up, from_rate).0;
+        row[at(O_PROCESSES)] = column(&|s| s.other[k].processes, from_count).0;
+    }
     row
 }
 
 struct Writer {
     day: i64,
     file: File,
-    said: [Option<String>; About::ALL.len()],
+    said: [Option<String>; About::COUNT],
 }
 
 impl Writer {
     fn open(folder: &Path, day: i64) -> Option<Writer> {
         fs::create_dir_all(folder).ok()?;
         let path = path(folder, day, WRITING);
-        let mut said: [Option<String>; About::ALL.len()] = Default::default();
+        let mut said: [Option<String>; About::COUNT] = Default::default();
         let mut sound = 0;
         // A day begun by an older version is written out again in this version's form before rows are added.
         if path.exists() {
@@ -280,7 +329,7 @@ impl Writer {
                 Some((read, length)) if read.day == day => {
                     sound = length as u64;
                     for note in &read.notes {
-                        said[note.about as usize] = Some(note.text.clone());
+                        said[note.about.index()] = Some(note.text.clone());
                     }
                     if Day::is_older(&before) {
                         let list = read.list();
@@ -321,11 +370,11 @@ impl Writer {
         Some(Writer { day, file, said })
     }
 
-    fn write(&mut self, at: i64, row: &Row, known: &[Option<String>; About::ALL.len()]) -> Option<()> {
+    fn write(&mut self, at: i64, row: &Row, known: &[Option<String>; About::COUNT]) -> Option<()> {
         let number = (at.rem_euclid(DAY_SECONDS) / STEP) as u16;
         let mut entry = Vec::new();
-        for about in About::ALL {
-            let i = about as usize;
+        for about in About::all() {
+            let i = about.index();
             if known[i].is_some() && known[i] != self.said[i] {
                 self.said[i] = known[i].clone();
                 let text = known[i].clone().unwrap_or_default();
@@ -404,6 +453,13 @@ fn tidy(folder: &Path, today: i64, choices: &Choices, ending: &mut Option<i64>) 
         if choices.archive {
             let _ = put_away(folder, &path);
         } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+    // Archived days past their time go too, but not while every finished day is past its time, when the clock may be
+    // wrong: one wrong day cannot take the archive.
+    if let Some(archive_from) = choices.archive_kept_from(today).filter(|_| !all_past) {
+        for (_, _, path) in files(&folder.join(ARCHIVE)).into_iter().filter(|f| f.0 < archive_from) {
             let _ = fs::remove_file(path);
         }
     }
@@ -492,6 +548,29 @@ pub fn would_delete(choices: &Choices) -> usize {
     days(&folder, false).into_iter().filter(|d| *d < kept_from).count()
 }
 
+/// How many archived days would be deleted as soon as these choices are saved.
+pub fn would_delete_archived(choices: &Choices) -> usize {
+    let (Some(folder), Some(from)) = (folder(), choices.archive_kept_from(day_of(dates::now()))) else { return 0 };
+    let mut days: Vec<i64> = files(&folder.join(ARCHIVE)).into_iter().map(|f| f.0).filter(|d| *d < from).collect();
+    days.dedup();
+    days.len()
+}
+
+/// Bytes in the archive.
+pub fn archive_size() -> u64 {
+    let Some(folder) = folder() else { return 0 };
+    files(&folder.join(ARCHIVE)).into_iter().filter_map(|f| fs::metadata(f.2).ok()).map(|m| m.len()).sum()
+}
+
+/// Deletes every archived day. Says whether all of them are gone.
+pub fn clear_archive() -> bool {
+    let Some(folder) = folder() else { return true };
+    let archive = folder.join(ARCHIVE);
+    let gone = files(&archive).into_iter().fold(true, |gone, f| fs::remove_file(f.2).is_ok() && gone);
+    let _ = fs::remove_dir(archive);
+    gone
+}
+
 /// Bytes in the log and its archive.
 pub fn size() -> u64 {
     let Some(folder) = folder() else { return 0 };
@@ -531,8 +610,10 @@ mod tests {
         Second { at, cpu: Some(cpu), ..Default::default() }
     }
 
-    fn known(net: &str) -> [Option<String>; 4] {
-        [Some("A processor".into()), None, None, Some(net.into())]
+    fn known(net: &str) -> [Option<String>; About::COUNT] {
+        let mut known: [Option<String>; About::COUNT] = Default::default();
+        (known[About::Cpu.index()], known[About::Net.index()]) = (Some("A processor".into()), Some(net.into()));
+        known
     }
 
     fn write_days(folder: &Path, days: impl Iterator<Item = i64>) {
@@ -563,7 +644,8 @@ mod tests {
         drop(w);
         let file = path(&folder, 100, WRITING);
         let mut cut = fs::read(&file).unwrap();
-        cut.extend([ROW_TAG, 9, 0, 1, 2]);
+        // A row of three figures, cut off after two.
+        cut.extend([ROW_TAG, 9, 0, 3, 1, 2]);
         fs::write(&file, cut).unwrap();
         let mut w = Writer::open(&folder, 100).unwrap();
         w.write(100 * DAY_SECONDS + 30, &[2; COLUMNS], &known("Wi-Fi")).unwrap();
@@ -591,7 +673,7 @@ mod tests {
     }
 
     /// A day that an earlier version began (version 1, 13 columns, with notes and a
-    /// cut tail) is written out again whole as version 2 by this build, and goes on. It also shows that the new form
+    /// cut tail) is written out again whole in this build's version (3), and goes on. It also shows that the new form
     /// needs about 6 percent more room than the old file.
     #[test]
     fn r1_a_first_version_day_is_written_again_whole() {
@@ -617,8 +699,8 @@ mod tests {
         w.write(day * DAY_SECONDS + 4000 * STEP, &row, &known("Wi-Fi")).unwrap();
         drop(w);
         let bytes = fs::read(path(&folder, day, WRITING)).unwrap();
-        println!("version-1 file {before_len} bytes, version-2 file {} bytes", bytes.len());
-        assert_eq!(bytes[4], 2);
+        println!("version-1 file {before_len} bytes, version-6 file {} bytes", bytes.len());
+        assert_eq!(bytes[4], 6);
         let read = read_day(&folder, day, false).unwrap();
         assert_eq!(read.rows.iter().flatten().count(), 4001);
         assert!((0..4000).all(|r| read.rows[r].unwrap()[..13] == [(r % 200) as u8; 13] && read.rows[r].unwrap()[PROCESSES] == NONE));
@@ -653,8 +735,38 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), old);
         fs::remove_dir(file.with_extension("hudnow.new")).unwrap();
         assert!(Writer::open(&folder, day).is_some());
-        assert_eq!(fs::read(&file).unwrap()[4], 2);
+        assert_eq!(fs::read(&file).unwrap()[4], 6);
         delete_all(&folder);
+    }
+
+    /// Archived days end after the years chosen, counted from when they were moved; kept for good when none is chosen,
+    /// and kept while every finished day is past its time, when the clock may be wrong.
+    #[test]
+    fn archived_days_end_after_the_years_chosen() {
+        for years in [0, 1] {
+            let folder = place(&format!("archive-years-{years}"));
+            write_days(&folder, (1..=3).chain(200..=202).chain(496..=500));
+            let choices = Choices { keep: 5, term: Term::Days, archive: true, archive_years: years, decided: true, ..Choices::FIRST };
+            assert!(tidy(&folder, 500, &choices, &mut None));
+            assert_eq!(days(&folder, false), (496..=500).collect::<Vec<_>>());
+            let archived: Vec<i64> = files(&folder.join(ARCHIVE)).into_iter().map(|f| f.0).collect();
+            // A year before the first day kept (495) is day 130 or so: days 1 to 3 are older.
+            assert_eq!(archived, if years == 0 { vec![1, 2, 3, 200, 201, 202] } else { vec![200, 201, 202] });
+            delete_all(&folder);
+            let _ = fs::remove_dir_all(folder.parent().unwrap());
+        }
+        // Every finished day past its time: the archive is left alone.
+        let folder = place("archive-years-away");
+        write_days(&folder, (1..=3).chain(200..=202));
+        fs::create_dir_all(folder.join(ARCHIVE)).unwrap();
+        for day in 1..=3 {
+            fs::rename(path(&folder, day, WRITING), path(&folder.join(ARCHIVE), day, DONE)).unwrap();
+        }
+        let choices = Choices { keep: 5, term: Term::Days, archive: true, archive_years: 1, decided: true, ..Choices::FIRST };
+        assert!(tidy(&folder, 900, &choices, &mut None));
+        assert!(files(&folder.join(ARCHIVE)).iter().any(|f| f.0 == 1));
+        delete_all(&folder);
+        let _ = fs::remove_dir_all(folder.parent().unwrap());
     }
 
     #[test]
@@ -702,6 +814,32 @@ mod tests {
         assert!(rows(49)[ROWS - 6..].iter().all(Option::is_some));
         assert_eq!(rows(50).iter().flatten().count(), 5);
         assert!(path(&folder, 49, DONE).exists() && !path(&folder, 49, WRITING).exists());
+        delete_all(&folder);
+    }
+
+    /// When the computer in one of the places changes, its new name is written with the first row that holds its
+    /// figures, not with the last row of the computer before it (review030 F10).
+    #[test]
+    fn a_new_name_comes_with_the_new_computers_first_row() {
+        let folder = place("names");
+        let choices = Choices { log: true, ..Choices::FIRST };
+        let mut keeper = Keeper::new(Trust::new(0));
+        let start = 60 * DAY_SECONDS;
+        for now in start..start + 40 {
+            let (name, cpu) = if now < start + 20 { ("nas", 10.0) } else { ("geodego", 90.0) };
+            keeper.take(&folder, Some(Message::Other(1, Some(name.into()))), now, EVEN, &choices);
+            keeper.take(&folder, Some(Message::Net(false)), now, EVEN, &choices);
+            let mut s = second(now, 5.0);
+            s.other[1].cpu = Some(cpu);
+            keeper.take(&folder, Some(Message::Second(s)), now, EVEN, &choices);
+        }
+        drop(keeper);
+        let day = read_day(&folder, 60, false).unwrap();
+        let names: Vec<_> = day.notes.iter().filter(|n| n.about == About::Other(1)).map(|n| (n.row, n.text.as_str())).collect();
+        assert_eq!(names, [(0, "nas"), (2, "geodego")]);
+        let cpu = |r: usize| day.rows[r].unwrap()[other_column(1, O_CPU)];
+        assert_eq!((cpu(1), cpu(2)), (from_whole_percent(10.0), from_whole_percent(90.0)));
+        assert!(day.rows[2].unwrap()[other_column(0, O_CPU)] == NONE);
         delete_all(&folder);
     }
 
@@ -842,6 +980,21 @@ mod tests {
                     net: Some((net, net / 12.0)),
                     top: Some(3.4e7 + (hour % 5) as f64 * 1e6),
                     processes: Some(240.0 + busy * 40.0 + (dice() * 6.0).floor()),
+                    other: {
+                        let mut other: [Other; OTHERS] = Default::default();
+                        other[0] = Other {
+                            cpu: Some(12.0 + busy * 20.0 + dice() * 5.0),
+                            cpu_heat: Some(52.0 + busy * 10.0),
+                            ram: Some(66.0 + dice()),
+                            gpu: Some(3.0 + dice() * 4.0),
+                            gpu_heat: None,
+                            down: Some(3e5 * (0.5 + dice())),
+                            up: Some(2e6 * (0.2 + busy)),
+                            processes: Some(180.0 + busy * 20.0 + (dice() * 4.0).floor()),
+                        };
+                        other[1] = Other { cpu: Some(4.0 + dice() * 3.0), ram: Some(31.0), down: Some(2e4), up: Some(1e4), processes: Some(95.0), ..Default::default() };
+                        other
+                    },
                 }]));
             }
             let first = day.rows.iter().position(Option::is_some).unwrap_or(0) as u16;
@@ -849,6 +1002,8 @@ mod tests {
                 (About::Cpu, detail::processor().unwrap()),
                 (About::Ram, detail::memory().unwrap()),
                 (About::Gpu, "An example graphics card".into()),
+                (About::Other(0), "home-server".into()),
+                (About::Other(1), "geodego".into()),
                 (About::Net, "Ethernet \u{b7} Home \u{b7} Example adapter".into()),
             ] {
                 day.notes.push(Note { row: first, about, text });

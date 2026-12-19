@@ -69,6 +69,11 @@ impl Palette {
 
     /// The colours Windows is set to now: light or dark for apps, the accent, or a contrast theme.
     pub fn now() -> Palette {
+        // The pictures that the tests write can ask for light or dark, whatever Windows is set to.
+        #[cfg(test)]
+        if let Ok(dark) = std::env::var("HUD_PICTURE_DARK") {
+            return Palette::plain(dark == "1");
+        }
         if high_contrast() {
             return Palette::contrast();
         }
@@ -136,7 +141,7 @@ fn readable_on(c: Rgb) -> Rgb {
     }
 }
 
-fn mix(a: Rgb, b: Rgb, part: f64) -> Rgb {
+pub fn mix(a: Rgb, b: Rgb, part: f64) -> Rgb {
     let one = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * part).round() as u8;
     (one(a.0, b.0), one(a.1, b.1), one(a.2, b.2))
 }
@@ -151,7 +156,9 @@ pub struct Look {
     pub scale: f32,
     pub text: HFONT,
     pub bold: HFONT,
-    icons: HFONT,
+    pub icons: HFONT,
+    /// The same icons at a smaller size, for chevrons and marks beside words.
+    pub small_icons: HFONT,
     pub page: HBRUSH,
     pub field: HBRUSH,
 }
@@ -193,6 +200,7 @@ impl Look {
                 text: font(13.0, 400, face),
                 bold: font(14.0, 600, face),
                 icons: font(17.0, 400, w!("Segoe Fluent Icons")),
+                small_icons: font(11.0, 400, w!("Segoe Fluent Icons")),
                 page: CreateSolidBrush(gdi(palette.page)),
                 field: CreateSolidBrush(gdi(palette.paper)),
             }
@@ -252,6 +260,12 @@ impl Look {
     /// Draws a button, a tick box or a round choice. They stay real Windows controls, so the keyboard and screen
     /// readers work with them as usual; only the paint is ours.
     pub unsafe fn draw_button(&self, draw: &NMCUSTOMDRAW) -> LRESULT {
+        self.draw_button_as(draw, false, self.page)
+    }
+
+    /// As `draw_button`, on a ground of the given brush. With `switches`, a tick box is drawn as a switch, and round
+    /// choices drawn as buttons join into one bar, rounded only at its ends.
+    pub unsafe fn draw_button_as(&self, draw: &NMCUSTOMDRAW, switches: bool, ground: HBRUSH) -> LRESULT {
         if draw.dwDrawStage != CDDS_PREPAINT {
             return LRESULT(CDRF_DODEFAULT as isize);
         }
@@ -263,14 +277,74 @@ impl Look {
         let state = draw.uItemState;
         let (hot, down) = (state.contains(CDIS_HOT), state.contains(CDIS_SELECTED));
         let off = state.contains(CDIS_DISABLED);
+        // The letters of the keyboard shortcuts are underlined only once Alt is pressed, as Windows draws its own
+        //.
+        let cues = if state.contains(CDIS_SHOWKEYBOARDCUES) { DRAW_TEXT_FORMAT(0) } else { DT_HIDEPREFIX };
         let p = &self.palette;
         let (dc, mut area) = (draw.hdc, draw.rc);
         let old = SelectObject(dc, self.text.into());
         SetBkMode(dc, TRANSPARENT);
         let kind = style & BS_TYPEMASK;
         let round = kind == BS_AUTORADIOBUTTON;
-        if (round || kind == BS_AUTOCHECKBOX) && style & BS_PUSHLIKE == 0 {
-            FillRect(dc, &area, self.page);
+        if switches && kind == BS_AUTOCHECKBOX && style & BS_PUSHLIKE == 0 {
+            FillRect(dc, &area, ground);
+            let (w, h) = (self.px(40), self.px(20));
+            let top = (area.top + area.bottom - h) / 2;
+            let track = if on { p.accent } else { mix(p.paper, p.soft, if hot { 0.18 } else { 0.0 }) };
+            let brush = CreateSolidBrush(gdi(track));
+            let pen = CreatePen(PS_SOLID, 1, gdi(if on { p.accent } else if hot { p.ink } else { p.soft }));
+            let (old_brush, old_pen) = (SelectObject(dc, brush.into()), SelectObject(dc, pen.into()));
+            let _ = RoundRect(dc, area.left, top, area.left + w, top + h, h, h);
+            let knob = CreateSolidBrush(gdi(if on { p.on_accent } else if hot { p.ink } else { p.soft }));
+            let none = CreatePen(PS_NULL, 0, COLORREF(0));
+            SelectObject(dc, knob.into());
+            SelectObject(dc, none.into());
+            let size = self.px(12);
+            let x = if on { area.left + w - self.px(4) - size } else { area.left + self.px(4) };
+            let y = top + (h - size) / 2;
+            let _ = Ellipse(dc, x, y, x + size, y + size);
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
+            for object in [brush.0, pen.0, knob.0, none.0] {
+                let _ = DeleteObject(HGDIOBJ(object));
+            }
+            SetTextColor(dc, gdi(if off { p.soft } else { p.ink }));
+            area.left += w + self.px(12);
+            DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_LEFT | cues);
+            area.left -= self.px(2);
+        } else if switches && round && style & BS_PUSHLIKE != 0 {
+            // One part of a bar of choices: rounded at the bar's ends only, with a line between parts.
+            FillRect(dc, &area, ground);
+            let first = style & WS_GROUP.0 as i32 != 0;
+            let next = GetWindow(button, GW_HWNDNEXT).unwrap_or_default();
+            let next_style = if next.is_invalid() { 0 } else { GetWindowLongW(next, GWL_STYLE) };
+            let last = next_style & WS_GROUP.0 as i32 != 0 || next_style & BS_TYPEMASK != BS_AUTORADIOBUTTON || next_style & BS_PUSHLIKE == 0;
+            let corner = self.px(8);
+            let face = if on { p.accent } else { mix(p.paper, p.ink, if down { 0.12 } else if hot { 0.06 } else { 0.0 }) };
+            let brush = CreateSolidBrush(gdi(face));
+            let pen = CreatePen(PS_SOLID, 1, gdi(if on { p.accent } else { p.edge }));
+            let (old_brush, old_pen) = (SelectObject(dc, brush.into()), SelectObject(dc, pen.into()));
+            let left = if first { area.left } else { area.left - corner };
+            let right = if last { area.right } else { area.right + corner };
+            let _ = RoundRect(dc, left, area.top, right, area.bottom, corner, corner);
+            if !first {
+                let edge = CreatePen(PS_SOLID, 1, gdi(p.edge));
+                SelectObject(dc, edge.into());
+                let _ = MoveToEx(dc, area.left, area.top, None);
+                let _ = LineTo(dc, area.left, area.bottom);
+                SelectObject(dc, pen.into());
+                let _ = DeleteObject(edge.into());
+            }
+            SelectObject(dc, old_brush);
+            SelectObject(dc, old_pen);
+            let _ = DeleteObject(brush.into());
+            let _ = DeleteObject(pen.into());
+            SelectObject(dc, self.text.into());
+            SetTextColor(dc, gdi(if on { p.on_accent } else if off { p.soft } else { p.ink }));
+            DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_CENTER | cues);
+            let _ = InflateRect(&mut area, -self.px(3), -self.px(3));
+        } else if (round || kind == BS_AUTOCHECKBOX) && style & BS_PUSHLIKE == 0 {
+            FillRect(dc, &area, ground);
             SelectObject(dc, self.icons.into());
             let mut place = RECT { right: area.left + self.px(20), ..area };
             let mut icon = |glyph: &str, color: Rgb| {
@@ -291,13 +365,14 @@ impl Look {
             SelectObject(dc, self.text.into());
             SetTextColor(dc, gdi(if off { p.soft } else { p.ink }));
             area.left += self.px(26);
-            DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+            DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_LEFT | cues);
             area.left -= self.px(2);
         } else {
-            let strong = on || kind == BS_DEFPUSHBUTTON;
+            // A greyed main button, such as Save with nothing changed, is drawn plain with faint words.
+            let strong = (on || kind == BS_DEFPUSHBUTTON) && !off;
             let (face, ink) = if strong { (p.accent, p.on_accent) } else { (p.paper, if off { p.soft } else { p.ink }) };
             let face = mix(face, ink, if down { 0.18 } else if hot { 0.08 } else { 0.0 });
-            FillRect(dc, &area, self.page);
+            FillRect(dc, &area, ground);
             let brush = CreateSolidBrush(gdi(face));
             let pen = CreatePen(PS_SOLID, 1, gdi(if strong { face } else { p.edge }));
             let (old_brush, old_pen) = (SelectObject(dc, brush.into()), SelectObject(dc, pen.into()));
@@ -308,7 +383,7 @@ impl Look {
             let _ = DeleteObject(brush.into());
             let _ = DeleteObject(pen.into());
             SetTextColor(dc, gdi(ink));
-            DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+            DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_CENTER | cues);
             let _ = InflateRect(&mut area, -self.px(3), -self.px(3));
         }
         if state.contains(CDIS_FOCUS) && state.contains(CDIS_SHOWKEYBOARDCUES) {
@@ -324,7 +399,7 @@ impl Look {
 impl Drop for Look {
     fn drop(&mut self) {
         unsafe {
-            for font in [self.text, self.bold, self.icons] {
+            for font in [self.text, self.bold, self.icons, self.small_icons] {
                 let _ = DeleteObject(font.into());
             }
             for brush in [self.page, self.field] {

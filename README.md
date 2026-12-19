@@ -1,10 +1,10 @@
 # Taskbar System HUD
 
-**Small live meters on the Windows 11 taskbar: CPU, RAM, GPU and network, and those of another computer if you like.**
+**Small live meters on the Windows 11 taskbar: CPU, RAM, GPU and network, and those of up to sixteen other computers if you like.**
 
 ![The meters on a dark taskbar](assets/meters.png)
 
-It works like the dashboard of a car. The readings sit where you already look, and you do not have to open anything to see them. Each meter has its name and figure on the left and a small moving graph on the right. It is one small program written in Rust, with nothing else to install. A version for Linux keeps a log on a server or a desktop and shows its meters on a web page, and the Windows meters can show that computer beside your own.
+It works like the dashboard of a car. The readings sit where you already look, and you do not have to open anything to see them. Each meter has its name and figure on the left and a small moving graph on the right. It is one small program written in Rust, with nothing else to install. A version for Linux keeps a log on a server or a desktop and shows its meters on a web page. The Windows meters can follow up to sixteen other computers, Windows or Linux: two or three beside your own on the taskbar, each on a tile with its name, and all of them in a panel.
 
 A [GeodeForge](https://geodeforge.com) tool.
 
@@ -65,9 +65,25 @@ Remove-Item -Recurse "$env:ProgramFiles\Taskbar System HUD"
 
 Right-click the meters to turn CPU, RAM, GPU and Net on or off one at a time. At least one stays on, so that there is always something to click. Your choices are remembered.
 
+In "Settings", the first line under "Computers" says where on the taskbar the meters go: "taskbar left", "taskbar center", just before the Start button, or "taskbar right", just before the clock and the icons beside it. If the place you chose has no room, they go where there is some. The next line is this computer. Choose "taskbar graphs" to show its meters with their graphs, "small taskbar" to show them without graphs, or "panel only" to keep them off the taskbar altogether. The icon by the clock stays either way, and a click on it opens the panel.
+
+## Click for the whole picture
+
+Click the meters, or choose "Show all computers" from their menu, and a panel opens above them with the latest readings of every computer you have listed, including those you keep off the taskbar. It shows eight computers at a time; turn the wheel over it for the rest, or drag its top edge (its bottom edge, if your taskbar is at the top) to show more or fewer. Drag it anywhere else to move it. It always stays wholly on a screen, and it comes back onto one if a screen is unplugged. It closes when you press Esc or click somewhere else. Turn on "Keep open" at its top if you would like it to stay; it then stays where you put it. Under each computer's name is the space left on its fullest drive, in red when less than a tenth is left, or, in red after a warning sign, a disk that reports a problem.
+
+## Alerts
+
+When something needs a look, the icon by the clock gives a Windows notice: a computer in your list stops answering for five minutes, a drive has less than a tenth of its space left, a disk reports a problem with its health, or a temperature stays at the top of its scale for three minutes. The notice makes no sound, Windows' own notification settings apply to it, and each cause is told at most once an hour. When several things happen at once they share a notice, and what does not fit follows in another ten seconds later. A computer that has not answered since the meters started is left alone, since it may simply be switched off. Click the notice to open the panel. Alerts are on from the start; turn them off under "Alerts" in "Settings".
+
+The disk's health comes from Windows' own storage service. On Linux it would need administrator rights and `smartctl`, so the Linux version shares the space on its drives but not their health.
+
+## The icon by the clock
+
+A small icon by the clock shows CPU, RAM and the GPU as tiny bars, and it stays there even when the taskbar has no room for the meters. Point at it for a note with the figures, click it for the panel, and right-click it for the same menu as the meters. Windows may first put a new icon under the ^ arrow by the clock. Drag it out onto the taskbar to keep it in view.
+
 ## Sharing the taskbar
 
-The meters look for free space and take only that. With centred icons they sit on the left, after the Windows widgets button if you use it. With left-aligned icons they sit beside the notification area. As space runs short the graphs narrow, and then only the numbers remain. If there is no room at all the meters hide until there is some; open the program again and its menu will appear, so you can turn a meter off or close it.
+The meters look for free space and take only that. At first they sit at the left: with centred icons after the Windows widgets button if you use it, and with left-aligned icons beside the notification area. "Where on the taskbar" in "Settings" moves them to the centre, just before Start, or to the right, just before the clock. As space runs short the graphs narrow, and then only the numbers remain. If there is no room at all the meters hide until there is some, and the icon by the clock keeps their menu within reach.
 
 They appear on the main taskbar only.
 
@@ -87,7 +103,11 @@ Every ten seconds the log takes one line of readings from the meters that you ha
 
 The log records the names of your processor and graphics chip, and the connection that Net was reading: Wi-Fi, Ethernet or mobile, the network adapter, and the name of the network. For Wi-Fi that is normally the name you chose it by, as Windows lists it. A list of network names can show where a laptop has been, so you can untick "Record the name of the network" and the rest is kept without it. The log stays on your own computer. It is not encrypted, and anyone who can open your files can read it.
 
-You decide how long each day is kept, in days, months or years, and what happens after that. The program can delete the day, or move it to an archive folder, where it stays until you delete it yourself. The archive needs no further squeezing, because every finished day is already packed as small as we could make it. On our laptop the readings came to about 40 KB for a full day, so a year is about 15 MB; we worked that out from one hour of use, and yours may differ. A log kept by an earlier version is read as it is, and today's file is brought up to the new layout the first time this version writes to it.
+You decide how long each day is kept, in days, months or years, and what happens after that. The program can delete the day, or move it to an archive folder, where it stays for good or for one, two or five years, as you choose. While the archive holds anything, "Clear the archive" in the Logs card deletes all of it, after asking, since that cannot be undone. The archive needs no further squeezing, because every finished day is already packed as small as we could make it. On our laptop the readings came to about 40 KB for a full day, so a year is about 15 MB; we worked that out from one hour of use, and yours may differ. Each other computer you list adds up to about 35 KB a day, and the settings window shows the estimate. A log kept by an earlier version is read as it is, and today's file is brought up to the new layout the first time this version writes to it.
+
+Save keeps the settings window open and greys itself until you change something again, so you can see that it was saved. Close then shuts the window. Hold Alt to see the underlined letters that reach each setting from the keyboard; the window says so beside "Contact us".
+
+You can go back to 0.2.0, but it cannot read the days that 0.3.0 wrote. It sets the day in progress aside under a name ending in `.unread` rather than write over it, and starts that day afresh. Neither version shows a day that has been set aside, but it stays in the log folder until you delete it.
 
 ## Look at the log
 
@@ -99,7 +119,9 @@ Turn the wheel to zoom in and out around the pointer, and drag to move through t
 
 To see the totals for a stretch of time, hold Shift and drag across the graphs. A strip under the dates gives the average and highest reading of each meter over that stretch, how much was downloaded and uploaded, and how much of the stretch the log covers. Hold Ctrl and Shift together to add more stretches, such as the same hour on several days, and the strip gives the totals for all of them together. Press Esc to clear them.
 
-"Save as CSV" writes the readings in view to a plain file that any spreadsheet can open. Your log is yours, and you should not need our program to use it.
+With other computers in your log, the list at the top has a tick box for each computer. Tick as many as you like; the graphs change as you tick. Each graph then draws each computer in its own colour, its second line dashed (the upload in the Net graph, the GPU's memory, the GPU's temperature), and the figures above the graph give each computer's value at the pointer under its name. Each computer's number of processes is its dashed line in the CPU graph, all on one scale, with the figure above the graph. A computer gives its number from 0.3.0 on; one with an older version, and readings logged before, have none. The shades of highest values and the top speed are left out while more than one computer is ticked, so the lines can be told apart. Where two computers' figures are alike, their lines lie on top of one another, and the window says so above the graphs. Picked stretches give each computer's totals in turn. The colours repeat after ten computers.
+
+"Save as CSV" writes a plain file that any spreadsheet can open, with the computers ticked, in the order of the list: for the stretches you picked, or for everything in view if you picked none. Your log is yours, and you should not need our program to use it.
 
 ## Let an assistant read the log, if you want
 
@@ -110,6 +132,8 @@ In Claude Code, one command in PowerShell adds it for your account:
 ```
 claude mcp add --scope user taskbar-system-hud '--' "$env:LOCALAPPDATA\Programs\Taskbar System HUD\taskbar-system-hud.exe" --mcp
 ```
+
+The assistant can ask for one computer alone, by the name the report gives it, such as "nas" or "raspberrypi (2)", or "this computer". From a command line the same is `--report --computer nas`.
 
 Other assistants ask for a command and its arguments: the command is the program in the folder above, and the argument is `--mcp`. You can then ask in plain words, for example "what did my computer do between nine and noon?" The report the connector gives is in English whatever your language, because assistants read it best that way.
 
@@ -140,21 +164,25 @@ To see the meters in a browser, put an address and port of that computer after `
 
 To remove it, run `sudo taskbar-system-hud --uninstall`. The log is kept unless you add `--delete-logs`, which removes the log and the program's account as well.
 
-## Another computer on your taskbar
+## Other computers on your taskbar
 
-Once a Linux computer shows its web page, the Windows meters can show its CPU, RAM, GPU and Net beside your own. Right-click the meters, open "Settings", and type the page's address under "Another computer", such as `100.64.0.5:8770`. Its meters follow yours after a thin line, and pointing at them gives its name. As room runs short they all lose their graphs together, and if even the figures do not fit, your own meters are shown alone. Empty the address to remove them.
+The Windows meters can show the CPU, RAM, GPU and Net of up to sixteen other computers. A taskbar has room for two or three beside your own; mark the rest "panel only", and they are a click away. Each one shares its meters at an address of its own. A Linux computer does that with its web page, as described above. A Windows computer does it from "Settings": type an address of that computer and a port under "Share these meters", such as `100.64.0.5:8770`, and choose Save. Windows may ask whether to allow the program on your network. If the address cannot be used, the window says why.
 
-The meters ask that page for its readings once a second. They send nothing about your own computer, and they ignore any proxy, because the address is meant to be one on your own network.
+Then, on the computer where you want to see them, right-click the meters, open "Settings", and type each address under "Computers". The list shows three at a time under this computer's own line; turn the wheel over it, or use the up and down arrow keys in an address box, to reach the rest. Beside each one, choose how it is shown. "taskbar graphs" puts it on the taskbar with its graphs, which it keeps as long as there is room. "small taskbar" puts it there without graphs. "panel only" keeps it off the taskbar and shows it only in the panel. On the taskbar each computer sits on a tile of its own, with its name on the left. If the tiles do not fit, the computers are shown without them before any is left off, and then those marked "small taskbar" give way, then the others one at a time from the last in the list. Any computer left off the taskbar is still in the panel. A computer that has not answered yet is called by its address until it does. Empty a box to remove that computer.
+
+The meters ask each computer for its readings once a second. They send nothing about your own computer, and they ignore any proxy, because each address is meant to be one on your own network. Sharing has no password and its traffic is not encrypted, so the same advice holds as for the Linux web page: give an address that only your own devices can reach, such as one on Tailscale, and never one that the internet can reach.
+
+If you keep a log, it records the other computers' readings too, under the names they give. In the log window, tick the computers you want from the list at the top to see their graphs. If two computers give the same name, they are told apart by their place in the list, as in "raspberrypi (2)". The report and the connector include them as well.
 
 ## What has not been tested
 
-We would rather tell you than have you find out. We have not yet tried the meters on a taskbar that another program has replaced or moved to a different edge. The ARM version is built from the same code, and we have not yet run it on an ARM device. The Linux version has run on a Debian NAS and on Ubuntu inside Windows, and its GPU reading has been seen on Intel built-in graphics, not yet on an AMD or NVIDIA card. The Intel temperature service has been added, used and removed from the menu on one laptop. It has not been tried on newer Intel models, across a restart of Windows, or with two people signed in at once, and we have not yet tried removing it by uninstalling the meters, or by hand. The log has been filled with made-up weeks and with real hours, and not yet with real months. If you try any of these, we would be glad to hear how it went.
+We would rather tell you than have you find out. We have not yet tried the meters on a taskbar that another program has replaced or moved to a different edge. Several computers on the taskbar have been tried with two at a time; the log and its report have been tried with sixteen made-up computers, and the panel and the settings window not yet with more than three real ones. The settings window's layout for a screen stood upright has been checked in a picture, not yet on such a screen. The ARM version is built from the same code, and we have not yet run it on an ARM device. The Linux version has run on a Debian NAS and on Ubuntu inside Windows, and its GPU reading has been seen on Intel built-in graphics, not yet on an AMD or NVIDIA card. The Intel temperature service has been added, used and removed from the menu on one laptop. It has not been tried on newer Intel models, across a restart of Windows, or with two people signed in at once, and we have not yet tried removing it by uninstalling the meters, or by hand. The log has been filled with made-up weeks and with real hours, and not yet with real months. If you try any of these, we would be glad to hear how it went.
 
 ## What it sends and what it keeps
 
-With the top speed line off and no other computer named, the Windows program makes no network connections. It has no account and no update check. The log, if you keep one, is in `%LOCALAPPDATA%\Taskbar System HUD\Logs`, and the program never sends it anywhere. If you connect an assistant, the assistant gets the report described above. The program keeps your choices in the Windows registry under `HKEY_CURRENT_USER\Software\Taskbar System HUD`, and "Start with Windows" adds one entry named "Taskbar System HUD" to the usual startup list. Installing adds a Start menu shortcut and an entry in the list of installed apps. The Intel temperature service, if you add it, keeps its latest reading under `HKEY_LOCAL_MACHINE\SOFTWARE\Taskbar System HUD`, which Windows clears at each restart.
+With the top speed line off, no other computer listed and nothing shared, the Windows program makes no network connections. It has no account and no update check. The log, if you keep one, is in `%LOCALAPPDATA%\Taskbar System HUD\Logs`, and the program never sends it anywhere. If you connect an assistant, the assistant gets the report described above. The program keeps your choices in the Windows registry under `HKEY_CURRENT_USER\Software\Taskbar System HUD`, and "Start with Windows" adds one entry named "Taskbar System HUD" to the usual startup list. Installing adds a Start menu shortcut and an entry in the list of installed apps. If you share your meters, the program answers at the address you gave, and only there, with this second's readings, the temperatures you show, the space on its fixed drives and their names (such as C:), what each disk says of its health and its model name, the computer's name and the program's version, and nothing else. It keeps no web page and shares no log. The Intel temperature service, if you add it, keeps its latest reading under `HKEY_LOCAL_MACHINE\SOFTWARE\Taskbar System HUD`, which Windows clears at each restart.
 
-The Linux program keeps its settings and its log in `/var/lib/taskbar-system-hud`. It opens a network connection only for its web page, and only at the address you give. The page shows the readings, the name of the processor, the amount of memory, the computer's name, the kind of connection and the program's version, and nothing else.
+The Linux program keeps its settings and its log in `/var/lib/taskbar-system-hud`. It opens a network connection only for its web page, and only at the address you give. The page shows the readings, the name of the processor, the amount of memory, the space on each of its file systems and where each is mounted, the computer's name, the kind of connection and the program's version, and nothing else.
 
 ## What it costs to run
 
@@ -179,11 +207,11 @@ The finished program is `target\release\taskbar-system-hud.exe`. The download is
 
 ## Tell us what you think
 
-Ideas, questions, and what you like or miss are welcome in the GeodeForge forum on GitHub Discussions, https://github.com/GeodeForge/geodeforge/discussions, which all our products share. If something does not work the way this page says, choose Problems there and fill in the short form: what you did, what you expected and what happened. An example helps. A better word in your own language is welcome too. Everything posted in the forum is public, so leave out anything private. A security problem should not go there; [SECURITY.md](SECURITY.md) explains how to report one privately.
+Ideas, questions, and what you like or miss are welcome in the GeodeForge forum on GitHub Discussions, https://github.com/GeodeForge/geodeforge/discussions, which all our products share. "Contact us" in the settings window opens it at the posts about these meters. If something does not work the way this page says, choose Problems there and fill in the short form: what you did, what you expected and what happened. An example helps. A better word in your own language is welcome too. Everything posted in the forum is public, so leave out anything private. A security problem should not go there; [SECURITY.md](SECURITY.md) explains how to report one privately.
 
 ## We invite you to double-check our work
 
-The places to begin are `src/speed.rs`, which holds the only code in the Windows program that reaches the internet, `src/remote.rs`, which reads another computer's page, `src/log.rs` and `src/pack.rs`, which write the log and pack it, `src/connector.rs` and `src/report.rs`, which answer an assistant, `src/helper.rs`, which holds the work done with administrator rights, `src/own.rs`, which it uses to make sure that the file it works with is the running program and that nobody else can change it, `src/setup.rs`, which installs and removes the program, and `src/place.rs`, which decides where the meters may sit. For Linux, `src/linux/web.rs` answers the web page and `src/linux/setup.rs` installs the service. If you find a fault or a claim here that does not hold, please tell us in the forum, or privately as SECURITY.md describes if it puts anyone at risk. An example helps.
+The places to begin are `src/speed.rs`, which holds the only code in the Windows program that reaches the internet, `src/remote.rs`, which reads the other computers' readings, `src/share.rs` and `src/serve.rs`, which share yours, `src/log.rs` and `src/pack.rs`, which write the log and pack it, `src/connector.rs` and `src/report.rs`, which answer an assistant, `src/helper.rs`, which holds the work done with administrator rights, `src/own.rs`, which it uses to make sure that the file it works with is the running program and that nobody else can change it, `src/setup.rs`, which installs and removes the program, and `src/place.rs`, which decides where the meters may sit. For Linux, `src/linux/web.rs` answers the web page and `src/linux/setup.rs` installs the service. If you find a fault or a claim here that does not hold, please tell us in the forum, or privately as SECURITY.md describes if it puts anyone at risk. An example helps.
 
 ## Licence
 

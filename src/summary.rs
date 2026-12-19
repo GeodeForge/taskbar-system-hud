@@ -6,7 +6,7 @@ use crate::dates::{day_of, DAY_SECONDS};
 use crate::heat::Unit;
 use crate::lang::{fill, tr};
 use crate::pack::*;
-use crate::shelf::Shelf;
+use crate::shelf::{Shelf, View};
 use crate::span::Span;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -67,8 +67,37 @@ fn decode(kind: Kind, v: u8) -> f64 {
     }
 }
 
-/// Adds up what the shelf holds for the stretches: row by row where it has them, else from its five-minute averages.
-pub fn totals(shelf: &Shelf, spans: &[Span], close: bool) -> Totals {
+/// The totals of the computers ticked, in lines. With one, as they have always been; with several, the length picked
+/// first, then each computer's lines, each line beginning with the computer's name.
+pub fn summary(shelf: &Shelf, spans: &[Span], close: bool, unit: Unit) -> Vec<String> {
+    let views = &shelf.views[..];
+    if let [one] = views {
+        return totals(one, spans, close).lines(unit);
+    }
+    let joined = join(spans.to_vec());
+    let picked = long(joined.iter().map(|s| s.long()).sum::<f64>() as i64);
+    let mut lines = vec![if joined.len() > 1 {
+        fill("{0} stretches, {1} in all.", &[&joined.len(), &picked])
+    } else {
+        fill("Picked: {0}.", &[&picked])
+    }];
+    for view in views {
+        let t = totals(view, spans, close);
+        let name = view.who.as_deref().unwrap_or(tr("This computer"));
+        let of = |line: &str| format!("{name} · {line}");
+        if t.covered == 0 {
+            lines.push(of(tr("There are no readings in what you picked.")));
+            continue;
+        }
+        lines.push(of(&fill("Readings cover {0}.", &[&long(t.covered)])));
+        lines.extend(t.measures(unit).iter().map(|l| of(l)));
+    }
+    lines
+}
+
+/// Adds up what one computer's view holds for the stretches: row by row where it has them, else from its five-minute
+/// averages.
+pub fn totals(shelf: &View, spans: &[Span], close: bool) -> Totals {
     let spans = join(spans.to_vec());
     let mut t = Totals { stretches: spans.len(), ..Default::default() };
     for span in &spans {
@@ -89,7 +118,7 @@ pub fn totals(shelf: &Shelf, spans: &[Span], close: bool) -> Totals {
 
 impl Totals {
     /// Adds one row, which stands for `rows` rows of the log; far out, `filled` says how many of them had each column.
-    fn add(&mut self, row: &Row, rows: f64, filled: Option<&[u8; COLUMNS]>) {
+    fn add(&mut self, row: &Own, rows: f64, filled: Option<&[u8; OWN_COLUMNS]>) {
         self.covered += rows as i64 * STEP;
         let had = |column: usize| filled.map_or(rows, |f| f[column] as f64);
         for (sum, (_, column, most, kind)) in self.sums.iter_mut().zip(MEASURES) {
@@ -121,6 +150,14 @@ impl Totals {
             lines.push(tr("There are no readings in what you picked.").into());
             return lines;
         }
+        lines.extend(self.measures(unit));
+        lines
+    }
+
+    /// Each measure's average and highest, and the amounts downloaded and uploaded.
+    fn measures(&self, unit: Unit) -> Vec<String> {
+        let unit = if unit == Unit::Off { Unit::Celsius } else { unit };
+        let mut lines = Vec::new();
         for (sum, (name, _, _, kind)) in self.sums.iter().zip(MEASURES) {
             if sum.rows == 0.0 {
                 continue;
@@ -178,15 +215,15 @@ mod tests {
     fn the_totals_weigh_each_row_by_the_readings_it_holds() {
         let day = 20_000;
         let mut rows = vec![None; ROWS];
-        let mut row = EMPTY;
+        let mut row = OWN_EMPTY;
         (row[CPU], row[CPU_MOST], row[DOWN], row[PROCESSES]) = (from_percent(20.0), from_percent(90.0), from_rate(1e6), from_count(300.0));
         for r in rows.iter_mut().take(12) {
             *r = Some(row);
         }
-        let mut busy = EMPTY;
+        let mut busy = OWN_EMPTY;
         (busy[CPU], busy[CPU_MOST]) = (from_percent(80.0), from_percent(80.0));
         rows[12] = Some(busy);
-        let mut shelf = Shelf::default();
+        let mut shelf = View::default();
         shelf.close.insert(day, Arc::new(Sheet::close(rows)));
         let start = (day * DAY_SECONDS) as f64;
         // Two stretches that overlap: the first 130 seconds hold all thirteen rows.
@@ -251,14 +288,14 @@ mod tests {
         let day = 20_000;
         let mut rows = vec![None; ROWS];
         for (i, r) in rows.iter_mut().take(30).enumerate() {
-            let mut row = EMPTY;
+            let mut row = OWN_EMPTY;
             row[CPU] = from_percent(10.0);
             if i < 15 {
                 row[DOWN] = from_rate(1e6);
             }
             *r = Some(row);
         }
-        let mut shelf = Shelf::default();
+        let mut shelf = View::default();
         shelf.wide.insert(day, Arc::new(crate::shelf::widen_for_tests(&rows)));
         shelf.close.insert(day, Arc::new(Sheet::close(rows)));
         let start = (day * DAY_SECONDS) as f64;
@@ -266,6 +303,41 @@ mod tests {
         let (close, far) = (totals(&shelf, &stretch, true), totals(&shelf, &stretch, false));
         println!("downloaded, row by row: {:.0} MB; from five-minute rows: {:.0} MB", close.down / 1e6, far.down / 1e6);
         assert!((far.down / close.down - 1.0).abs() < 0.1, "{} against {}", far.down, close.down);
+    }
+
+    /// With several computers ticked, the strip gives each computer's totals, named, for the same stretches.
+    #[test]
+    fn each_ticked_computer_has_its_own_totals() {
+        let day = 20_000;
+        let rows_at = |cpu: f64, from: usize| {
+            let mut rows = vec![None; ROWS];
+            for r in rows.iter_mut().skip(from).take(6) {
+                let mut row = OWN_EMPTY;
+                row[CPU] = from_percent(cpu);
+                *r = Some(row);
+            }
+            rows
+        };
+        let mut shelf = Shelf::default();
+        for (who, cpu, from) in [(None, 20.0, 0), (Some("nas"), 60.0, 0), (Some("pi"), 10.0, 1000)] {
+            let mut view = View::of(who.map(String::from));
+            view.close.insert(day, Arc::new(Sheet::close(rows_at(cpu, from))));
+            shelf.views.push(view);
+        }
+        let start = (day * DAY_SECONDS) as f64;
+        let lines = summary(&shelf, &[Span { from: start, to: start + 60.0 }], true, Unit::Celsius);
+        println!("{lines:#?}");
+        assert_eq!(lines[0], "Picked: 1 min.");
+        assert!(lines.contains(&"This computer · Readings cover 1 min.".to_string()));
+        assert!(lines.contains(&"This computer · CPU: average 20%, highest 20%".to_string()));
+        assert!(lines.contains(&"nas · CPU: average 60%, highest 60%".to_string()));
+        assert!(lines.contains(&"pi · There are no readings in what you picked.".to_string()));
+        let two = summary(&shelf, &[Span { from: start, to: start + 20.0 }, Span { from: start + 30.0, to: start + 50.0 }], true, Unit::Celsius);
+        assert_eq!(two[0], "2 stretches, 0 min in all.");
+        // One computer alone reads as before.
+        shelf.views.truncate(1);
+        let one = summary(&shelf, &[Span { from: start, to: start + 60.0 }], true, Unit::Celsius);
+        assert_eq!(one[0], "Picked: 1 min. Readings cover 1 min.");
     }
 
     #[test]

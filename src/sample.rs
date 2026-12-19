@@ -167,6 +167,8 @@ pub struct Graphics {
     pub memory: Memory,
     pub celsius: Option<f64>,
     pub limit: Option<f64>,
+    /// Graphics built into the processor, whose heat is the processor's own.
+    pub built_in: bool,
 }
 
 pub fn read_processes() -> Option<u32> {
@@ -264,7 +266,7 @@ impl Nvidia {
             let mut t = 0u32;
             (unsafe { read(self.device, 0, &mut t) } == 0).then_some(t as f64)
         });
-        Some(Graphics { load: u.gpu as f64, memory: Memory { used: m.used, total: m.total }, celsius, limit: self.limit })
+        Some(Graphics { load: u.gpu as f64, memory: Memory { used: m.used, total: m.total }, celsius, limit: self.limit, built_in: false })
     }
 }
 

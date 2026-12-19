@@ -7,7 +7,7 @@ use crate::dates::{day_of, now, DAY_SECONDS};
 use crate::heat::Unit;
 use crate::lang::tr;
 use crate::log;
-use crate::look::{bring_forward, control, register, Look, Palette};
+use crate::look::{bring_forward, control, gdi, mix, register, Look, Palette, Rgb};
 use crate::shelf::{Loader, Wish};
 use crate::span::Span;
 use crate::{read_number, save_number, OWN_KEY};
@@ -23,6 +23,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const ASK: &str = "--logs";
@@ -37,6 +38,7 @@ const FURTHER: usize = 211;
 const LATEST: usize = 212;
 const OLDER: usize = 220;
 const EXPORT: usize = 221;
+const OTHERS: usize = 222;
 const GRAPH: usize = 300;
 
 const RANGES: [(&str, f64); 5] = [
@@ -50,6 +52,11 @@ const ZOOMS: [(usize, &str); 3] = [(NEARER, texts!("Zoom in")), (FURTHER, texts!
 /// The tick box needs room for its box as well as its words; a button for its edges.
 const TICK_MORE: i32 = 34;
 const BUTTON_MORE: i32 = 22;
+/// The choice of computers needs room for its arrow, and its list for the tick boxes.
+const CHOICE_MORE: i32 = 40;
+const TICK_ROOM: i32 = 26;
+/// A tick in Segoe Fluent Icons and Segoe MDL2 Assets.
+const TICK: &str = "\u{e73e}";
 const NEWS: u32 = WM_APP + 2;
 const SAVED: u32 = WM_APP + 3;
 const REFRESH_MS: u32 = 5000;
@@ -67,6 +74,12 @@ struct State {
     placed: Cell<bool>,
     shown: Cell<u8>,
     archive: Cell<bool>,
+    /// The computers whose figures the graphs show (see shelf::Wish), as last applied.
+    who: RefCell<Vec<Option<String>>>,
+    /// The other computers in the choice, after "This computer", in its order.
+    names: RefCell<Vec<String>>,
+    /// Which lines of the choice are ticked: "This computer" first, then `names`.
+    ticks: RefCell<Vec<bool>>,
     cursor: Cell<Option<f64>>,
     drag: Cell<Option<(i32, Span)>>,
     unit: Unit,
@@ -120,6 +133,9 @@ pub fn show() {
             placed: Cell::new(false),
             shown: Cell::new(read_number(OWN_KEY, SHOWN).map_or(0b11111, |s| s as u8 & 0b11111)),
             archive: Cell::new(Choices::read().archive),
+            who: RefCell::new(vec![None]),
+            names: RefCell::new(Vec::new()),
+            ticks: RefCell::new(vec![true]),
             cursor: Cell::new(None),
             drag: Cell::new(None),
             unit: Unit::from_saved(read_number(OWN_KEY, crate::HEAT_NAME)),
@@ -135,6 +151,8 @@ pub fn show() {
         }
         SetTimer(Some(window), 1, REFRESH_MS, None);
         wish(window);
+        // The shortcut letters are underlined only once Alt is pressed, as in Windows' own windows.
+        SendMessageW(window, WM_CHANGEUISTATE, Some(WPARAM((UIS_INITIALIZE | (UISF_HIDEACCEL | UISF_HIDEFOCUS) << 16) as usize)), None);
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
         let mut msg = MSG::default();
@@ -172,6 +190,21 @@ unsafe fn build(window: HWND) -> Option<()> {
         let tick = BS_AUTOCHECKBOX | stop | group;
         let older = control(window, w!("BUTTON"), tr("With archive"), tick, OLDER, &look).ok()?;
         SendMessageW(older, BM_SETCHECK, Some(WPARAM(state.archive.get() as usize)), None);
+        // A list of tick boxes: a click on a line
+        // ticks it and leaves the list open; the graphs change when it closes.
+        let style = CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL.0 as i32 | stop;
+        let choice = control(window, w!("COMBOBOX"), "", style, OTHERS, &look).ok()?;
+        SendMessageW(choice, CB_ADDSTRING, None, Some(LPARAM(HSTRING::from(tr("This computer")).as_ptr() as isize)));
+        SendMessageW(choice, CB_SETCURSEL, Some(WPARAM(0)), None);
+        if look.palette.dark {
+            let _ = SetWindowTheme(choice, w!("DarkMode_CFD"), PCWSTR::null());
+        }
+        let _ = SetWindowSubclass(choice, Some(on_choice), 1, 0);
+        let mut info = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
+        if GetComboBoxInfo(choice, &mut info).is_ok() {
+            // A drop-down's list has no parent to ask, so it is told which window it belongs to.
+            let _ = SetWindowSubclass(info.hwndList, Some(on_choice_list), 2, window.0 as usize);
+        }
         control(window, w!("BUTTON"), tr("Save as CSV"), push | group, EXPORT, &look).ok()?;
         state.graph.set(control(window, GRAPHS, "Graphs", stop | group, GRAPH, &look).ok()?);
         look.title_bar(window);
@@ -202,7 +235,7 @@ unsafe fn arrange(window: HWND) {
         &[METER, METER + 1, METER + 2, METER + 3, METER + 4],
         &[RANGE, RANGE + 1, RANGE + 2, RANGE + 3, RANGE + 4],
         &[NEARER, FURTHER, LATEST],
-        &[OLDER, EXPORT],
+        &[OLDER, OTHERS, EXPORT],
     ];
     let mut moves = Vec::new();
     let (top, text) = {
@@ -216,19 +249,26 @@ unsafe fn arrange(window: HWND) {
                     .iter()
                     .filter_map(|id| {
                         let part = GetDlgItem(Some(window), *id as i32).ok()?;
+                        parts.push(part);
+                        if *id == OTHERS {
+                            let names = state.names.borrow();
+                            let widest = names.iter().map(|n| look.width(window, n)).chain([look.width(window, tr("This computer"))]).max();
+                            return Some(widest.unwrap_or(0) + look.px(CHOICE_MORE + TICK_ROOM));
+                        }
                         let mut words = [0u16; 64];
                         let length = GetWindowTextW(part, &mut words) as usize;
                         let more = if *id == OLDER { TICK_MORE } else { BUTTON_MORE };
                         let words = String::from_utf16_lossy(&words[..length]);
-                        parts.push(part);
                         Some(look.width(window, &words) + look.px(more))
                     })
                     .collect()
             })
             .collect();
         let (places, bottom) = rows(&widths, area.right, look.scale);
+        let choice = GetDlgItem(Some(window), OTHERS as i32).unwrap_or_default();
         for (part, (x, y, w)) in parts.into_iter().zip(places) {
-            moves.push((part, (x, y, w, tall)));
+            // The choice's height holds its list as well, when it is open.
+            moves.push((part, (x, y + if part == choice { look.px(3) } else { 0 }, w, if part == choice { tall * 8 } else { tall })));
         }
         (bottom, look.text)
     };
@@ -279,12 +319,7 @@ unsafe fn wide(state: &State) -> f32 {
 /// From the first reading to now, and never less than ten minutes.
 fn all(state: &State) -> Span {
     let to = now() as f64;
-    let shelf = state.loader.shelf();
-    let first = shelf.days.first().map_or(to, |day| {
-        let sheet = shelf.wide.get(day);
-        let row = sheet.and_then(|s| s.rows.iter().position(Option::is_some).map(|i| i as i64 * s.step));
-        (day * DAY_SECONDS + row.unwrap_or(0)) as f64
-    });
+    let first = state.loader.shelf().first_reading().map_or(to, |at| at as f64);
     Span { from: first.min(to - 600.0), to }
 }
 
@@ -296,6 +331,7 @@ unsafe fn wish(window: HWND) {
         from: day_of(span.from as i64),
         to: day_of(span.to as i64),
         close: near(span, wide(state)),
+        who: state.who.borrow().clone(),
     });
 }
 
@@ -371,12 +407,180 @@ unsafe fn refresh(window: HWND) {
     let _ = InvalidateRect(Some(state.graph.get()), None, false);
 }
 
+/// The computers ticked, in the order of the list: None for this one, else another by its name. With none ticked,
+/// this computer, so that the graphs are never empty for want of a choice.
+fn ticked(ticks: &[bool], names: &[String]) -> Vec<Option<String>> {
+    let who: Vec<Option<String>> = ticks
+        .iter()
+        .enumerate()
+        .filter(|(_, on)| **on)
+        .filter_map(|(i, _)| if i == 0 { Some(None) } else { names.get(i - 1).map(|n| Some(n.clone())) })
+        .collect();
+    if who.is_empty() {
+        vec![None]
+    } else {
+        who
+    }
+}
+
+/// What the closed choice says: the computers ticked, by name.
+fn ticked_text(who: &[Option<String>]) -> String {
+    let name = |w: &Option<String>| w.clone().unwrap_or_else(|| tr("This computer").to_string());
+    who.iter().map(name).collect::<Vec<_>>().join(", ")
+}
+
+/// Ticks or clears a line of the choice, and the graphs follow at once, with the list still open.
+unsafe fn tick(window: HWND, line: usize) {
+    let Some(state) = state(window) else { return };
+    if let Some(on) = state.ticks.borrow_mut().get_mut(line) {
+        *on = !*on;
+    }
+    choose_computer(window, false);
+}
+
+/// The computers ticked above the graphs. When the list closes with every line cleared, this computer's line is
+/// ticked again, as the graphs show it; while it is open the line stays clear, so another can be ticked instead.
+unsafe fn choose_computer(window: HWND, closed: bool) {
+    let Some(state) = state(window) else { return };
+    let who = ticked(&state.ticks.borrow(), &state.names.borrow());
+    if closed && !state.ticks.borrow().iter().any(|t| *t) {
+        state.ticks.borrow_mut()[0] = true;
+    }
+    let choice = GetDlgItem(Some(window), OTHERS as i32).unwrap_or_default();
+    let _ = InvalidateRect(Some(choice), None, false);
+    if *state.who.borrow() != who {
+        *state.who.borrow_mut() = who;
+        wish(window);
+        let _ = InvalidateRect(Some(state.graph.get()), None, false);
+    }
+}
+
+/// The closed choice keeps the keyboard's Space for ticking the line in view while its list is open.
+unsafe extern "system" fn on_choice(choice: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    match msg {
+        WM_CHAR if wp.0 == ' ' as usize && SendMessageW(choice, CB_GETDROPPEDSTATE, None, None).0 != 0 => {
+            let line = SendMessageW(choice, CB_GETCURSEL, None, None).0;
+            if let (Ok(line), Ok(window)) = (usize::try_from(line), GetParent(choice)) {
+                tick(window, line);
+                let mut info = COMBOBOXINFO { cbSize: size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
+                if GetComboBoxInfo(choice, &mut info).is_ok() {
+                    let _ = InvalidateRect(Some(info.hwndList), None, false);
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(choice, Some(on_choice), 1);
+        }
+        _ => {}
+    }
+    DefSubclassProc(choice, msg, wp, lp)
+}
+
+/// The open list: a press on a line ticks it, and the release that would close the list is kept from it, so that
+/// several can be ticked in one go. A click outside the list, Enter or Esc closes it.
+unsafe extern "system" fn on_choice_list(list: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, window: usize) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let at = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+            let mut inside = RECT::default();
+            let _ = GetClientRect(list, &mut inside);
+            if PtInRect(&inside, at).as_bool() {
+                let found = SendMessageW(list, LB_ITEMFROMPOINT, None, Some(LPARAM(((at.y as isize) << 16) | (at.x as isize & 0xffff)))).0;
+                // The high word says the point is past the last line.
+                let (line, past) = ((found & 0xffff) as usize, (found >> 16) & 0xffff != 0);
+                if !past {
+                    tick(HWND(window as *mut _), line);
+                    let mut item = RECT::default();
+                    SendMessageW(list, LB_GETITEMRECT, Some(WPARAM(line)), Some(LPARAM(&mut item as *mut RECT as isize)));
+                    let _ = InvalidateRect(Some(list), Some(&item), false);
+                }
+            }
+        }
+        WM_LBUTTONUP => return LRESULT(0),
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(list, Some(on_choice_list), 2);
+        }
+        _ => {}
+    }
+    DefSubclassProc(list, msg, wp, lp)
+}
+
+/// One line of the choice: a tick box and a name in the open list; the computers ticked in the closed box.
+unsafe fn draw_choice(state: &State, draw: &DRAWITEMSTRUCT) {
+    let look = state.look.borrow();
+    let p = &look.palette;
+    let dc = draw.hDC;
+    let closed = draw.itemState.0 & ODS_COMBOBOXEDIT.0 != 0;
+    let lit = !closed && draw.itemState.0 & ODS_SELECTED.0 != 0;
+    let back = CreateSolidBrush(gdi(if lit { mix(p.paper, p.accent, 0.2) } else { p.paper }));
+    FillRect(dc, &draw.rcItem, back);
+    let _ = DeleteObject(back.into());
+    let r = draw.rcItem;
+    let flags = DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX;
+    if closed {
+        let text = ticked_text(&state.who.borrow());
+        put_words(dc, look.text, p.ink, &text, RECT { left: r.left + look.px(4), ..r }, flags);
+        return;
+    }
+    let line = draw.itemID as usize;
+    let on = state.ticks.borrow().get(line).copied().unwrap_or(false);
+    let size = look.px(14);
+    let top = r.top + (r.bottom - r.top - size) / 2;
+    let boxed = RECT { left: r.left + look.px(6), top, right: r.left + look.px(6) + size, bottom: top + size };
+    let fill = CreateSolidBrush(gdi(if on { p.accent } else { p.paper }));
+    let pen = CreatePen(PS_SOLID | PS_INSIDEFRAME, 1, gdi(if on { p.accent } else { p.soft }));
+    let (old_brush, old_pen) = (SelectObject(dc, fill.into()), SelectObject(dc, pen.into()));
+    let _ = RoundRect(dc, boxed.left, boxed.top, boxed.right, boxed.bottom, look.px(4), look.px(4));
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    let _ = DeleteObject(fill.into());
+    let _ = DeleteObject(pen.into());
+    if on {
+        put_words(dc, look.small_icons, p.on_accent, TICK, boxed, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    }
+    let mut text = vec![0u16; SendMessageW(draw.hwndItem, CB_GETLBTEXTLEN, Some(WPARAM(line)), None).0.max(0) as usize + 1];
+    let length = SendMessageW(draw.hwndItem, CB_GETLBTEXT, Some(WPARAM(line)), Some(LPARAM(text.as_mut_ptr() as isize))).0.max(0) as usize;
+    let text = String::from_utf16_lossy(&text[..length.min(text.len())]);
+    put_words(dc, look.text, p.ink, &text, RECT { left: r.left + look.px(TICK_ROOM), ..r }, flags);
+}
+
+unsafe fn put_words(dc: HDC, font: HFONT, color: Rgb, text: &str, area: RECT, flags: DRAW_TEXT_FORMAT) {
+    let old = SelectObject(dc, font.into());
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, gdi(color));
+    let mut area = area;
+    let mut text: Vec<u16> = text.encode_utf16().collect();
+    DrawTextW(dc, &mut text, &mut area, flags);
+    SelectObject(dc, old);
+}
+
+/// Adds the computers the log has named since the choice was last filled.
+unsafe fn more_names(window: HWND) {
+    let Some(state) = state(window) else { return };
+    let found = state.loader.shelf().names.clone();
+    let choice = GetDlgItem(Some(window), OTHERS as i32).unwrap_or_default();
+    let mut grew = false;
+    for name in found {
+        if !state.names.borrow().contains(&name) {
+            SendMessageW(choice, CB_ADDSTRING, None, Some(LPARAM(HSTRING::from(name.as_str()).as_ptr() as isize)));
+            state.names.borrow_mut().push(name);
+            state.ticks.borrow_mut().push(false);
+            grew = true;
+        }
+    }
+    if grew {
+        arrange(window);
+    }
+}
+
 unsafe fn news(window: HWND) {
     let Some(state) = state(window) else { return };
+    more_names(window);
     let known = {
         let shelf = state.loader.shelf();
         // With several days the last one is a full one. With fewer, the first reading says where to begin.
-        shelf.days.len() > 2 || shelf.days.first().is_some_and(|d| shelf.wide.contains_key(d))
+        shelf.days.len() > 2 || shelf.first_read()
     };
     if known && !state.placed.get() {
         // Opens on the last day, or on less if the log is younger.
@@ -550,14 +754,33 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         let Some(state) = state(window) else { return DefWindowProcW(window, msg, wp, lp) };
         match msg {
             WM_COMMAND => {
-                if (wp.0 >> 16) as u32 == BN_CLICKED {
-                    command(window, wp.0 & 0xffff);
+                let (id, what) = (wp.0 & 0xffff, (wp.0 >> 16) as u32);
+                if id == OTHERS {
+                    if what == CBN_CLOSEUP {
+                        choose_computer(window, true);
+                    }
+                } else if what == BN_CLICKED {
+                    command(window, id);
                 }
             }
             WM_NOTIFY => {
                 let header = &*(lp.0 as *const NMHDR);
                 if header.code == NM_CUSTOMDRAW {
                     return state.look.borrow().draw_button(&*(lp.0 as *const NMCUSTOMDRAW));
+                }
+            }
+            WM_MEASUREITEM => {
+                let measure = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
+                if measure.CtlType == ODT_COMBOBOX {
+                    measure.itemHeight = state.look.borrow().px(24) as u32;
+                    return LRESULT(1);
+                }
+            }
+            WM_DRAWITEM => {
+                let draw = &*(lp.0 as *const DRAWITEMSTRUCT);
+                if draw.CtlType == ODT_COMBOBOX {
+                    draw_choice(state, draw);
+                    return LRESULT(1);
                 }
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => wheel(window, msg, wp, lp),
@@ -638,10 +861,13 @@ unsafe fn export(window: HWND) {
         return;
     }
     let Some(file) = ask_where(window) else { return };
-    let (span, archive, to) = (state.span.get(), state.archive.get(), window.0 as isize);
+    // The stretches picked, if any; else the whole view.
+    let picked = state.picked.borrow().clone();
+    let spans = if picked.is_empty() { vec![state.span.get()] } else { picked };
+    let (who, archive, to) = (state.who.borrow().clone(), state.archive.get(), window.0 as isize);
     state.saving.set(true);
     std::thread::spawn(move || {
-        let done = write_csv(&folder, &file, span, archive).is_ok();
+        let done = write_csv(&folder, &file, &spans, &who, archive).is_ok();
         let _ = PostMessageW(Some(HWND(to as *mut _)), SAVED, WPARAM(done as usize), LPARAM(0));
     });
 }
@@ -673,7 +899,7 @@ mod tests {
             METERS.iter().map(|m| words(m, BUTTON_MORE)).collect(),
             RANGES.iter().map(|r| words(r.0, BUTTON_MORE)).collect(),
             ZOOMS.iter().map(|z| words(z.1, BUTTON_MORE)).collect(),
-            vec![words("With archive", TICK_MORE), words("Save as CSV", BUTTON_MORE)],
+            vec![words("With archive", TICK_MORE), words("This computer", CHOICE_MORE + TICK_ROOM), words("Save as CSV", BUTTON_MORE)],
         ]
     }
 
@@ -695,6 +921,17 @@ mod tests {
         }
     }
 
+    /// The ticks become the computers shown, in the list's order; with none ticked, this computer.
+    #[test]
+    fn the_ticked_computers_are_shown() {
+        let names = vec!["nas".to_string(), "pi".to_string()];
+        assert_eq!(ticked(&[true, false, false], &names), [None]);
+        assert_eq!(ticked(&[false, true, true], &names), [Some("nas".to_string()), Some("pi".to_string())]);
+        assert_eq!(ticked(&[true, false, true], &names), [None, Some("pi".to_string())]);
+        assert_eq!(ticked(&[false, false, false], &names), [None]);
+        assert_eq!(ticked_text(&[None, Some("pi".into())]), "This computer, pi");
+    }
+
     /// The same at 150 and 200 percent.
     #[test]
     fn r12_every_language_fits_the_log_window_when_scaled() {
@@ -707,7 +944,7 @@ mod tests {
                     METERS.iter().map(|m| words(m, BUTTON_MORE)).collect::<Vec<_>>(),
                     RANGES.iter().map(|r| words(r.0, BUTTON_MORE)).collect(),
                     ZOOMS.iter().map(|z| words(z.1, BUTTON_MORE)).collect(),
-                    vec![words("With archive", TICK_MORE), words("Save as CSV", BUTTON_MORE)],
+                    vec![words("With archive", TICK_MORE), words("This computer", CHOICE_MORE + TICK_ROOM), words("Save as CSV", BUTTON_MORE)],
                 ];
                 let narrowest = ((420 - 2 * 12) as f32 * s) as i32;
                 for w in groups.iter().flatten() {
