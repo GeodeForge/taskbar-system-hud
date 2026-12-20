@@ -4,6 +4,8 @@
 
 ![The meters on a dark taskbar](assets/meters.png)
 
+[Watch the animated tour](https://claude.ai/artifact/BRixzVouh7mbTPVRzq1RNJ) to see it move. It opens on claude.ai, and the computers and readings in it are made up.
+
 It works like the dashboard of a car. The readings sit where you already look, and you do not have to open anything to see them. Each meter has its name and figure on the left and a small moving graph on the right. It is one small program written in Rust, with nothing else to install. A version for Linux keeps a log on a server or a desktop and shows its meters on a web page. The Windows meters can follow up to sixteen other computers, Windows or Linux: two or three beside your own on the taskbar, each on a tile with its name, and all of them in a panel.
 
 A [GeodeForge](https://geodeforge.com) tool.
