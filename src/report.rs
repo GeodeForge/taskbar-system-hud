@@ -672,14 +672,14 @@ mod tests {
             day.rows[i] = Some(row);
         }
         day.notes.push(Note { row: 0, about: About::Other(0), text: "nas".into() });
-        day.notes.push(Note { row: 180, about: About::Other(0), text: "geodego".into() });
+        day.notes.push(Note { row: 180, about: About::Other(0), text: "tablet".into() });
         day.notes.push(Note { row: 0, about: About::Other(2), text: "laptop".into() });
         std::fs::write(folder.join(dates::write(20_000) + ".hudlog"), day.pack()).unwrap();
         let from = 20_000 * DAY_SECONDS;
         let text = write(&folder, from, from + HOUR, Lang::En).unwrap();
         let part = |name: &str| text.split(&format!("{name}, another computer")).nth(1).unwrap().split("by the hour").next().unwrap().to_string();
         assert!(part("nas").contains("read for 30 min") && part("nas").contains("CPU: 10 %, highest 10 %"), "{text}");
-        assert!(part("geodego").contains("read for 30 min") && part("geodego").contains("CPU: 90 %, highest 90 %"), "{text}");
+        assert!(part("tablet").contains("read for 30 min") && part("tablet").contains("CPU: 90 %, highest 90 %"), "{text}");
         assert!(part("laptop").contains("read for 1 h") && part("laptop").contains("GPU: 5 %, highest 80 %"), "{text}");
         assert_eq!(text.matches("another computer whose meters were shown").count(), 3);
         std::fs::remove_dir_all(folder).unwrap();

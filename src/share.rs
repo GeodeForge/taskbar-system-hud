@@ -29,6 +29,8 @@ pub struct Now {
     pub up: Option<f64>,
     /// How many processes are running, from 0.3.0 on, while the CPU meter is on.
     pub processes: Option<f64>,
+    /// The connection's top download speed, while its check is on.
+    pub top: Option<f64>,
 }
 
 static NOW: Mutex<Option<(Now, Instant)>> = Mutex::new(None);
@@ -124,8 +126,11 @@ fn json(host: &str, now: &Now) -> String {
     let value = |v: Option<f64>| v.filter(|v| v.is_finite()).map_or("null".into(), |v| format!("{v:.1}"));
     // The name holds only letters, digits and hyphens once tidied, but it is written as JSON text either way.
     let name: String = host.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    // Turned off, it is gone from the next answer on.
+    let mut more = crate::more::latest();
+    more.mac = more.mac.filter(|_| crate::more::wake_shared());
     format!(
-        r#"{{"version":"{}","host":"{name}","cpu":{},"ram":{},"ramUsed":{},"ramTotal":{},"cpuHeat":{},"gpu":{},"gpuUsed":{},"gpuTotal":{},"gpuHeat":{},"gpuBuiltIn":{},"down":{},"up":{},"processes":{},{}}}"#,
+        r#"{{"version":"{}","host":"{name}","cpu":{},"ram":{},"ramUsed":{},"ramTotal":{},"cpuHeat":{},"gpu":{},"gpuUsed":{},"gpuTotal":{},"gpuHeat":{},"gpuBuiltIn":{},"down":{},"up":{},"processes":{},"netTop":{},{},{}}}"#,
         env!("CARGO_PKG_VERSION"),
         value(now.cpu),
         value(now.ram),
@@ -140,7 +145,9 @@ fn json(host: &str, now: &Now) -> String {
         value(now.down),
         value(now.up),
         value(now.processes),
+        value(now.top),
         crate::drives::json(&crate::drives::latest()),
+        crate::more::json(&more),
     )
 }
 
@@ -162,8 +169,8 @@ mod tests {
     #[test]
     fn what_is_shared_reads_as_another_computer() {
         let now = Now { cpu: Some(12.5), ram: Some(40.0), cpu_heat: Some(55.0), gpu: Some(3.0), gpu_built_in: true, down: Some(1024.0), ..Default::default() };
-        let r = crate::remote::read(json("geodego", &now).as_bytes()).unwrap();
-        assert_eq!((r.host.as_str(), r.cpu, r.ram, r.cpu_heat, r.gpu, r.down, r.up), ("geodego", Some(12.5), Some(40.0), Some(55.0), Some(3.0), Some(1024.0), None));
+        let r = crate::remote::read(json("laptop", &now).as_bytes()).unwrap();
+        assert_eq!((r.host.as_str(), r.cpu, r.ram, r.cpu_heat, r.gpu, r.down, r.up), ("laptop", Some(12.5), Some(40.0), Some(55.0), Some(3.0), Some(1024.0), None));
         assert!(json("a\"b", &Now::default()).contains(r#""host":"ab""#));
         assert!(r.gpu_built_in && !crate::remote::read(json("pc", &Now::default()).as_bytes()).unwrap().gpu_built_in);
         // The drives go along and read back, whatever this computer holds.
@@ -186,7 +193,7 @@ mod tests {
         let body = r#"{"host":"nas","drives":[{"name":"/","total":1000,"free":50},{"name":"/x","total":10,"free":20},{"name":"","total":1,"free":0},{"total":5}],"disks":[{"name":"WD Red","health":"bad"},{"name":"b","health":"fine"}]}"#;
         let r = crate::remote::read(body.as_bytes()).unwrap();
         assert_eq!(r.drives.drives.len(), 1);
-        assert!(r.drives.drives[0].nearly_full());
+        assert!(r.drives.drives[0].under_part(Default::default()));
         assert_eq!(r.drives.disks.len(), 1);
         assert_eq!(r.drives.disks[0].health, crate::drives::Health::Bad);
         // An older computer sends none.

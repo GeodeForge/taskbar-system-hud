@@ -6,11 +6,16 @@
 <meta name="color-scheme" content="light dark">
 <title>Taskbar System HUD</title>
 <style>
-:root{--plane:#f9f9f9;--surface:#ffffff;--ink:#191919;--ink2:#666666;--grid:#e6e6e6;--s1:#257de0;--s1soft:#84b9f3;--s2:#f47230;--s2soft:#f8b08c;--line:#dddddd}
-@media (prefers-color-scheme:dark){:root{--plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#2a2a2a;--s1:#338ced;--s1soft:#1757ac;--s2:#e76624;--s2soft:#8a3d16;--line:#333333}}
+:root{--plane:#f9f9f9;--surface:#ffffff;--ink:#191919;--ink2:#666666;--grid:#e6e6e6;--s1:#257de0;--s1soft:#84b9f3;--s2:#f47230;--s2soft:#f8b08c;--line:#dddddd;--warn:#b3261e}
+@media (prefers-color-scheme:dark){:root{--plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#2a2a2a;--s1:#338ced;--s1soft:#1757ac;--s2:#e76624;--s2soft:#8a3d16;--line:#333333;--warn:#ff8a80}}
 *{box-sizing:border-box}
 [hidden]{display:none !important}
 body{margin:0;background:var(--plane);color:var(--ink);font:14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.top{position:relative}
+.contact{position:absolute;right:16px;top:calc(50% + 2.5px);transform:translateY(-50%);color:var(--s1);text-decoration:none;white-space:nowrap}
+.contact:hover,.contact:focus-visible{text-decoration:underline}
+@media (max-width:760px){.band .st{display:none !important}}
+@media (max-width:520px){.band{justify-content:flex-start !important}}
 .band{display:flex;align-items:center;justify-content:center;gap:clamp(10px,2.4vw,24px);padding:14px 16px 9px}
 .band img{display:block}
 .band .wm{height:clamp(19px,3vw,30px)}.band .cl{height:clamp(38px,6vw,58px)}.band .st{height:clamp(11px,1.8vw,18px)}
@@ -19,6 +24,8 @@ body{margin:0;background:var(--plane);color:var(--ink);font:14px/1.4 system-ui,-
 main{max-width:1100px;margin:0 auto;padding:4px 16px 24px}
 h1{font-size:18px;margin:6px 0 2px}
 .about{color:var(--ink2);margin:0 0 12px}
+.about:empty, .trouble:empty { display: none; }
+.trouble { color: var(--warn); font-weight: 600; margin: 0 0 12px; }
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
 .tile{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .tile .label{color:var(--ink2);font-size:12px}
@@ -43,6 +50,7 @@ footer{color:var(--ink2);font-size:12px;text-align:center;padding:10px}
 </style>
 </head>
 <body>
+<header class="top">
 <div class="band" role="img" aria-label="GeodeForge">
   <img class="wm light-text" src="/band/wordmark-light-text.png" alt="">
   <img class="wm dark-text" src="/band/wordmark-dark-text.png" alt="">
@@ -50,14 +58,18 @@ footer{color:var(--ink2);font-size:12px;text-align:center;padding:10px}
   <img class="st light-text" src="/band/strapline-light-text.png" alt="">
   <img class="st dark-text" src="/band/strapline-dark-text.png" alt="">
 </div>
+<a class="contact" href="https://github.com/GeodeForge/geodeforge/discussions?discussions_q=HUD" target="_blank" rel="noopener noreferrer"><span data-t>Contact us</span> ↗</a>
+</header>
 <main>
   <h1 id="host">Taskbar System HUD</h1>
   <p class="about" id="about" data-t>Reading…</p>
+  <p class="about" id="more"></p>
+  <p class="trouble" id="trouble" role="status"></p>
   <div class="tiles">
     <div class="tile"><div class="label">CPU</div><div class="figure" id="t-cpu">–</div><div class="small" id="t-heat">&nbsp;</div></div>
     <div class="tile"><div class="label">RAM</div><div class="figure" id="t-ram">–</div><div class="small" id="t-ram2">&nbsp;</div></div>
     <div class="tile gpu-only" hidden><div class="label">GPU</div><div class="figure" id="t-gpu">–</div><div class="small" id="t-gpu2">&nbsp;</div></div>
-    <div class="tile"><div class="label" data-t>Download</div><div class="figure" id="t-down">–</div><div class="small">bytes a second</div></div>
+    <div class="tile"><div class="label" data-t>Download</div><div class="figure" id="t-down">–</div><div class="small" id="t-top">bytes a second</div></div>
     <div class="tile"><div class="label" data-t>Upload</div><div class="figure" id="t-up">–</div><div class="small">bytes a second</div></div>
   </div>
   <div class="bar" role="group" aria-label="Span" data-t-label>

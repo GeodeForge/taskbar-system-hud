@@ -11,6 +11,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPRO
 
 /// The height of the band's row, at 96 dots an inch.
 pub const HEIGHT: i32 = 60;
+/// The middle of the wordmark, and of Contact us at the band's right end, whose letters are smaller.
+pub const LEVEL: i32 = HEIGHT / 2 + 2;
+/// How tall Contact us is there.
+pub const LINK: i32 = 28;
 const HEIGHTS: [i32; 3] = [24, 46, 14];
 const GAP: i32 = 16;
 
@@ -90,8 +94,9 @@ unsafe fn blend(dc: HDC, x: i32, y: i32, p: &Picture) {
 }
 
 /// Draws the band centred across the top of a window's client area. A window too narrow for all of it shows the
-/// wordmark and the cluster, and one narrower still the cluster alone.
-pub unsafe fn paint(dc: HDC, area: &RECT, look: &Look) {
+/// wordmark and the cluster, and one narrower still the cluster alone. `beside` is the room at the right end that
+/// Contact us takes; as much is kept free at the left, so that the band stays in the middle.
+pub unsafe fn paint(dc: HDC, area: &RECT, look: &Look, beside: i32) {
     let dark = look.palette.dark;
     let key = (look.px(100), dark);
     MADE.with(|made| {
@@ -103,7 +108,7 @@ pub unsafe fn paint(dc: HDC, area: &RECT, look: &Look) {
             *made = pictures.map(|p| (key, p));
         }
         let Some((_, pictures)) = made.as_ref() else { return };
-        let room = area.right - area.left - look.px(24);
+        let room = area.right - area.left - 2 * beside.max(look.px(12));
         let gap = look.px(GAP);
         let width = |parts: &[&Picture]| parts.iter().map(|p| p.width).sum::<i32>() + gap * (parts.len() as i32 - 1);
         let all: Vec<&Picture> = pictures.iter().collect();
@@ -121,7 +126,7 @@ pub unsafe fn paint(dc: HDC, area: &RECT, look: &Look) {
                 x = area.left + (area.right - area.left - cluster.width) / 2 - gap - words.width;
             }
         }
-        let middle = area.top + look.px(HEIGHT) / 2 + look.px(2);
+        let middle = area.top + look.px(LEVEL);
         for p in shown {
             blend(dc, x, middle - p.height / 2, p);
             x += p.width + gap;

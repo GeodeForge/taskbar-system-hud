@@ -2,8 +2,13 @@
 //! connector the same way, and can show the meters on a web page for the computers that should see them.
 
 pub mod gpu;
+pub mod helper;
+pub mod phone;
 pub mod sample;
 pub mod setup;
+pub mod speed;
+pub mod tool;
+pub mod upkeep;
 pub mod web;
 
 use crate::{choices, connector, dates, log, report};
@@ -35,10 +40,39 @@ LogKeepUnit = 2
 # Move old days to the Archive folder instead of deleting them: 1 yes, 0 no.
 LogArchive = 0
 
+# How many years a day stays in the Archive folder before it is deleted: 1, 2 or 5, or 0 to keep it for good.
+LogArchiveYears = 0
+
 # The web page with the meters, at an address and port of this computer, such as 100.64.0.5:8770 for a Tailscale
 # address. Anyone who can reach that address can see the page, so give one that only your own devices reach.
 # Leave it empty for no web page.
 WebAddress =
+
+# Find the top speed of the connection: 1 yes, 0 no. The only way to measure it is to use it, so each check downloads
+# 50 MB from speed.cloudflare.com; once an hour can come to 1.2 GB a day. It needs the program curl.
+ShowTopSpeed = 0
+
+# Minutes from one check of the top speed to the next.
+SpeedCheckMinutes = 60
+
+# Send a line to your phone when something here needs a look: a drive running out of room, a disk or a RAID in trouble,
+# a container that failed, a temperature that stays red. Give the address of an ntfy server and a channel of your own
+# on it, such as http://100.64.0.5:8090/hud-x7k2m9, and follow the same channel in the ntfy app on the phone. Leave it
+# empty for no alerts. To try it: taskbar-system-hud --test-alert
+AlertAddress =
+
+# The access token, if your ntfy server asks for one. Others with an account on this computer can read this file.
+AlertToken =
+
+# When a drive is low: less than this many percent of it free, or less than this many GB. 0 leaves a figure out. With
+# DriveAlertBoth = 1 both have to be true before it counts. The web page marks a drive by these too.
+DriveAlertPercent = 15
+DriveAlertGB = 15
+DriveAlertBoth = 0
+
+# Let the computers that can read these meters see this computer's hardware address, which they need to wake it from
+# sleep: 1 yes, 0 no.
+ShareWake = 0
 ";
 
 /// The folder that holds the settings and the log. Set by the service, or the system one if it is installed, or
@@ -130,6 +164,10 @@ const HELP: &str = "Taskbar System HUD for Linux keeps a log of CPU, RAM, temper
   taskbar-system-hud --mcp           the connector for an assistant, over standard input and output
   sudo taskbar-system-hud --install  install it as a service that starts with the computer
   sudo taskbar-system-hud --uninstall [--delete-logs]
+  sudo taskbar-system-hud --helper disks,containers
+                                     add the helper, which watches the disks' health, the containers or both;
+                                     --helper none takes it away
+  taskbar-system-hud --test-alert    send a line to the phone address in the settings
   taskbar-system-hud --version";
 
 pub fn main() {
@@ -140,6 +178,9 @@ pub fn main() {
         Some(connector::ASK) => connector::serve(),
         Some(setup::INSTALL) => std::process::exit(setup::install()),
         Some(setup::UNINSTALL) => std::process::exit(setup::uninstall(words.iter().any(|w| w == "--delete-logs"))),
+        Some(helper::CHOOSE) => std::process::exit(setup::helper(&words[1..])),
+        Some(helper::RUN) => std::process::exit(helper::run(&words[1..])),
+        Some(phone::TEST) => std::process::exit(phone::test()),
         Some("--version") => println!("taskbar-system-hud {}", env!("CARGO_PKG_VERSION")),
         Some("--help" | "-h") => println!("{HELP}"),
         Some(other) => {
@@ -174,12 +215,27 @@ fn serve() {
     let shared = web::Shared::new(home.join("Logs"));
     web::start(shared.clone());
     crate::drives::start();
+    crate::more::start();
+    speed::start();
+    let mut phone = phone::Phone::start();
+    let mut seconds = 0u64;
+    let mut test_before = speed::state();
     let mut sampler = sample::Sampler::new();
     let mut next = Instant::now();
     let mut reloaded = Instant::now();
     let mut gpu_named: Option<Option<String>> = None;
     loop {
-        let now = sampler.read();
+        let mut now = sampler.read();
+        let test_now = speed::state();
+        // The program's own speed checks are not the person's traffic.
+        let testing = test_now.0 || test_now != test_before;
+        test_before = test_now;
+        now.net = now.net.filter(|_| !testing);
+        now.top = speed::top();
+        if seconds % 5 == 0 {
+            phone.look(now.cpu_heat, now.gpu.and_then(|g| g.heat));
+        }
+        seconds += 1;
         let at = dates::now();
         let name = sampler.gpu_name();
         if gpu_named.as_ref() != Some(&name) {
@@ -195,6 +251,7 @@ fn serve() {
             gpu_memory: now.gpu.and_then(|g| g.memory).map(|(used, total)| used as f64 * 100.0 / total as f64),
             gpu_heat: now.gpu.and_then(|g| g.heat),
             net: now.net,
+            top: now.top,
             processes: sample::processes(),
             ..Default::default()
         }));

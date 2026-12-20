@@ -39,6 +39,7 @@ const LATEST: usize = 212;
 const OLDER: usize = 220;
 const EXPORT: usize = 221;
 const OTHERS: usize = 222;
+const CONTACT: usize = 223;
 const GRAPH: usize = 300;
 
 const RANGES: [(&str, f64); 5] = [
@@ -96,63 +97,7 @@ pub fn show() {
         if bring_forward(CLASS) {
             return;
         }
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Some(folder) = log::folder() else { return };
-        let Some(chart) = Chart::new() else { return };
-        let Some(instance) = register(CLASS, Some(on_message), IDC_ARROW) else { return };
-        if register(GRAPHS, Some(on_graph), IDC_CROSS).is_none() {
-            return;
-        }
-        let made = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
-            CLASS,
-            &HSTRING::from(tr("Taskbar System HUD logs")),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            None,
-            None,
-            Some(instance),
-            None,
-        );
-        let Ok(window) = made else { return };
-        let to = window.0 as isize;
-        let loader = Loader::start(folder, move || {
-            let _ = PostMessageW(Some(HWND(to as *mut _)), NEWS, WPARAM(0), LPARAM(0));
-        });
-        let end = now() as f64;
-        let state = State {
-            look: RefCell::new(Look::new(GetDpiForWindow(window))),
-            chart: RefCell::new(chart),
-            loader,
-            graph: Cell::new(HWND::default()),
-            span: Cell::new(Span { from: end - 3600.0, to: end }),
-            live: Cell::new(true),
-            placed: Cell::new(false),
-            shown: Cell::new(read_number(OWN_KEY, SHOWN).map_or(0b11111, |s| s as u8 & 0b11111)),
-            archive: Cell::new(Choices::read().archive),
-            who: RefCell::new(vec![None]),
-            names: RefCell::new(Vec::new()),
-            ticks: RefCell::new(vec![true]),
-            cursor: Cell::new(None),
-            drag: Cell::new(None),
-            unit: Unit::from_saved(read_number(OWN_KEY, crate::HEAT_NAME)),
-            said: RefCell::new(String::new()),
-            saving: Cell::new(false),
-            picked: RefCell::new(Vec::new()),
-            picking: Cell::new(None),
-        };
-        SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(Box::new(state)) as isize);
-        if build(window).is_none() {
-            let _ = DestroyWindow(window);
-            return;
-        }
-        SetTimer(Some(window), 1, REFRESH_MS, None);
-        wish(window);
-        // The shortcut letters are underlined only once Alt is pressed, as in Windows' own windows.
-        SendMessageW(window, WM_CHANGEUISTATE, Some(WPARAM((UIS_INITIALIZE | (UISF_HIDEACCEL | UISF_HIDEFOCUS) << 16) as usize)), None);
+        let Some(window) = open() else { return };
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
         let mut msg = MSG::default();
@@ -163,6 +108,68 @@ pub fn show() {
             }
         }
     }
+}
+
+/// Makes the window, not yet shown.
+pub unsafe fn open() -> Option<HWND> {
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let Some(folder) = log::folder() else { return None };
+    let Some(chart) = Chart::new() else { return None };
+    let Some(instance) = register(CLASS, Some(on_message), IDC_ARROW) else { return None };
+    if register(GRAPHS, Some(on_graph), IDC_CROSS).is_none() {
+        return None;
+    }
+    let made = CreateWindowExW(
+        WS_EX_CONTROLPARENT,
+        CLASS,
+        &HSTRING::from(tr("Taskbar System HUD logs")),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        None,
+        None,
+        Some(instance),
+        None,
+    );
+    let Ok(window) = made else { return None };
+    let to = window.0 as isize;
+    let loader = Loader::start(folder, move || {
+        let _ = PostMessageW(Some(HWND(to as *mut _)), NEWS, WPARAM(0), LPARAM(0));
+    });
+    let end = now() as f64;
+    let state = State {
+        look: RefCell::new(Look::new(GetDpiForWindow(window))),
+        chart: RefCell::new(chart),
+        loader,
+        graph: Cell::new(HWND::default()),
+        span: Cell::new(Span { from: end - 3600.0, to: end }),
+        live: Cell::new(true),
+        placed: Cell::new(false),
+        shown: Cell::new(read_number(OWN_KEY, SHOWN).map_or(0b11111, |s| s as u8 & 0b11111)),
+        archive: Cell::new(Choices::read().archive),
+        who: RefCell::new(vec![None]),
+        names: RefCell::new(Vec::new()),
+        ticks: RefCell::new(vec![true]),
+        cursor: Cell::new(None),
+        drag: Cell::new(None),
+        unit: Unit::from_saved(read_number(OWN_KEY, crate::HEAT_NAME)),
+        said: RefCell::new(String::new()),
+        saving: Cell::new(false),
+        picked: RefCell::new(Vec::new()),
+        picking: Cell::new(None),
+    };
+    SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(Box::new(state)) as isize);
+    if build(window).is_none() {
+        let _ = DestroyWindow(window);
+        return None;
+    }
+    SetTimer(Some(window), 1, REFRESH_MS, None);
+    wish(window);
+    // The shortcut letters are underlined only once Alt is pressed, as in Windows' own windows.
+    SendMessageW(window, WM_CHANGEUISTATE, Some(WPARAM((UIS_INITIALIZE | (UISF_HIDEACCEL | UISF_HIDEFOCUS) << 16) as usize)), None);
+    Some(window)
 }
 
 unsafe fn state<'a>(window: HWND) -> Option<&'a State> {
@@ -207,6 +214,7 @@ unsafe fn build(window: HWND) -> Option<()> {
         }
         control(window, w!("BUTTON"), tr("Save as CSV"), push | group, EXPORT, &look).ok()?;
         state.graph.set(control(window, GRAPHS, "Graphs", stop | group, GRAPH, &look).ok()?);
+        control(window, w!("BUTTON"), tr("Contact us"), push | group, CONTACT, &look).ok()?;
         look.title_bar(window);
     }
     first_place(window);
@@ -272,6 +280,7 @@ unsafe fn arrange(window: HWND) {
         }
         (bottom, look.text)
     };
+    moves.push((GetDlgItem(Some(window), CONTACT as i32).unwrap_or_default(), contact_at(window, &state.look.borrow(), area.right)));
     for (part, (x, y, w, h)) in moves {
         SendMessageW(part, WM_SETFONT, Some(WPARAM(text.0 as usize)), Some(LPARAM(0)));
         let _ = SetWindowPos(part, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -279,6 +288,13 @@ unsafe fn arrange(window: HWND) {
     let (w, h) = (area.right.max(0), (area.bottom - top).max(0));
     let _ = SetWindowPos(state.graph.get(), None, 0, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+/// Contact us at the right end of the band, level with the middle of its words: its left, top, width and height.
+unsafe fn contact_at(window: HWND, look: &Look, right: i32) -> (i32, i32, i32, i32) {
+    let wide = crate::settings::link_width(window, look);
+    let tall = look.px(crate::band::LINK);
+    (right - look.px(12) - wide, look.px(crate::band::LEVEL) - tall / 2, wide, tall)
 }
 
 /// Where each button goes: a group stays on one row when it can, and a row is begun when the next would not fit.
@@ -528,14 +544,8 @@ unsafe fn draw_choice(state: &State, draw: &DRAWITEMSTRUCT) {
     let size = look.px(14);
     let top = r.top + (r.bottom - r.top - size) / 2;
     let boxed = RECT { left: r.left + look.px(6), top, right: r.left + look.px(6) + size, bottom: top + size };
-    let fill = CreateSolidBrush(gdi(if on { p.accent } else { p.paper }));
-    let pen = CreatePen(PS_SOLID | PS_INSIDEFRAME, 1, gdi(if on { p.accent } else { p.soft }));
-    let (old_brush, old_pen) = (SelectObject(dc, fill.into()), SelectObject(dc, pen.into()));
-    let _ = RoundRect(dc, boxed.left, boxed.top, boxed.right, boxed.bottom, look.px(4), look.px(4));
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    let _ = DeleteObject(fill.into());
-    let _ = DeleteObject(pen.into());
+    let (fill, edge) = if on { (p.accent, p.accent) } else { (p.paper, p.soft) };
+    crate::smooth::rounded(dc, boxed, fill, Some((edge, 1)), look.px(4));
     if on {
         put_words(dc, look.small_icons, p.on_accent, TICK, boxed, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
     }
@@ -759,12 +769,17 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     if what == CBN_CLOSEUP {
                         choose_computer(window, true);
                     }
+                } else if id == CONTACT && what == BN_CLICKED {
+                    crate::settings::contact(window);
                 } else if what == BN_CLICKED {
                     command(window, id);
                 }
             }
             WM_NOTIFY => {
                 let header = &*(lp.0 as *const NMHDR);
+                if header.code == NM_CUSTOMDRAW && header.idFrom == CONTACT {
+                    return crate::settings::draw_link(&*(lp.0 as *const NMCUSTOMDRAW), &state.look.borrow(), true);
+                }
                 if header.code == NM_CUSTOMDRAW {
                     return state.look.borrow().draw_button(&*(lp.0 as *const NMCUSTOMDRAW));
                 }
@@ -783,6 +798,15 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     return LRESULT(1);
                 }
             }
+            WM_SETCURSOR => {
+                if GetDlgItem(Some(window), CONTACT as i32).is_ok_and(|link| link == HWND(wp.0 as *mut _)) {
+                    if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(Some(hand));
+                        return LRESULT(1);
+                    }
+                }
+                return DefWindowProcW(window, msg, wp, lp);
+            }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => wheel(window, msg, wp, lp),
             WM_TIMER => refresh(window),
             NEWS => news(window),
@@ -797,7 +821,9 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let mut area = RECT::default();
                 let _ = GetClientRect(window, &mut area);
                 FillRect(HDC(wp.0 as *mut _), &area, state.look.borrow().page);
-                crate::band::paint(HDC(wp.0 as *mut _), &area, &state.look.borrow());
+                let look = state.look.borrow();
+                let beside = area.right - contact_at(window, &look, area.right).0 + look.px(12);
+                crate::band::paint(HDC(wp.0 as *mut _), &area, &look, beside);
                 return LRESULT(1);
             }
             WM_SIZE => {

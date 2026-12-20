@@ -826,7 +826,7 @@ mod tests {
         let mut keeper = Keeper::new(Trust::new(0));
         let start = 60 * DAY_SECONDS;
         for now in start..start + 40 {
-            let (name, cpu) = if now < start + 20 { ("nas", 10.0) } else { ("geodego", 90.0) };
+            let (name, cpu) = if now < start + 20 { ("nas", 10.0) } else { ("laptop", 90.0) };
             keeper.take(&folder, Some(Message::Other(1, Some(name.into()))), now, EVEN, &choices);
             keeper.take(&folder, Some(Message::Net(false)), now, EVEN, &choices);
             let mut s = second(now, 5.0);
@@ -836,7 +836,7 @@ mod tests {
         drop(keeper);
         let day = read_day(&folder, 60, false).unwrap();
         let names: Vec<_> = day.notes.iter().filter(|n| n.about == About::Other(1)).map(|n| (n.row, n.text.as_str())).collect();
-        assert_eq!(names, [(0, "nas"), (2, "geodego")]);
+        assert_eq!(names, [(0, "nas"), (2, "laptop")]);
         let cpu = |r: usize| day.rows[r].unwrap()[other_column(1, O_CPU)];
         assert_eq!((cpu(1), cpu(2)), (from_whole_percent(10.0), from_whole_percent(90.0)));
         assert!(day.rows[2].unwrap()[other_column(0, O_CPU)] == NONE);
@@ -1003,7 +1003,7 @@ mod tests {
                 (About::Ram, detail::memory().unwrap()),
                 (About::Gpu, "An example graphics card".into()),
                 (About::Other(0), "home-server".into()),
-                (About::Other(1), "geodego".into()),
+                (About::Other(1), "laptop".into()),
                 (About::Net, "Ethernet \u{b7} Home \u{b7} Example adapter".into()),
             ] {
                 day.notes.push(Note { row: first, about, text });

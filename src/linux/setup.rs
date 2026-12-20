@@ -1,6 +1,7 @@
 //! Installs the logger as a systemd service that starts with the computer, under an account of its own that can
 //! write only its own folder, and takes it away again.
 
+use super::helper::{self, Parts};
 use super::{FIRST_SETTINGS, SYSTEM_HOME};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -13,6 +14,8 @@ const UNIT: &str = "/etc/systemd/system/taskbar-system-hud.service";
 const ACCOUNT: &str = "taskbar-system-hud";
 const SERVICE: &str = "taskbar-system-hud.service";
 
+// Not ProtectKernelModules: it hides /lib/modules, where a newer kernel waiting for a restart is seen. The service has
+// no rights to load a module anyway, and the filter refuses the calls (review040l F3).
 pub const UNIT_TEXT: &str = "\
 [Unit]
 Description=Taskbar System HUD log
@@ -34,7 +37,7 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
-ProtectKernelModules=yes
+SystemCallFilter=~@module
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
@@ -152,6 +155,10 @@ pub fn install() -> i32 {
     if !run("systemctl", &["daemon-reload"]) || !run("systemctl", &["enable", SERVICE]) || !run("systemctl", &["restart", SERVICE]) {
         return 1;
     }
+    // The helper, if it was added, runs the same program file, so it takes up the new one too.
+    if helper_parts().is_some_and(|parts| !add_helper(parts)) {
+        return 1;
+    }
     println!(
         "Taskbar System HUD is installed and keeping the log in {logs}.\n\
          Its settings are in {settings}; the web page is off until you give it an address there.\n\
@@ -160,11 +167,74 @@ pub fn install() -> i32 {
     0
 }
 
+/// What the helper was last added for, as its own service file says.
+fn helper_parts() -> Option<Parts> {
+    parts_in(&std::fs::read_to_string(helper::UNIT).ok()?)
+}
+
+fn parts_in(unit: &str) -> Option<Parts> {
+    let words = unit.lines().find_map(|l| l.strip_prefix("ExecStart=")?.split_once(helper::RUN).map(|w| w.1))?;
+    Parts::read(words.split_whitespace())
+}
+
+fn add_helper(parts: Parts) -> bool {
+    if let Err(why) = write_file(helper::UNIT, helper::unit_text(parts).as_bytes(), 0o644) {
+        eprintln!("Could not write {}: {why}.", helper::UNIT);
+        return false;
+    }
+    run("systemctl", &["daemon-reload"]) && run("systemctl", &["enable", helper::SERVICE]) && run("systemctl", &["restart", helper::SERVICE])
+}
+
+fn remove_helper() {
+    if Path::new(helper::UNIT).exists() {
+        let _ = run("systemctl", &["disable", "--now", helper::SERVICE]);
+        let _ = std::fs::remove_file(helper::UNIT);
+        let _ = run("systemctl", &["daemon-reload"]);
+    }
+}
+
+/// Adds the helper for what the person names, or takes it away.
+pub fn helper(words: &[String]) -> i32 {
+    let Some(parts) = Parts::read(words.iter().map(String::as_str)) else {
+        eprintln!("Say what the helper is for: {0} disks, {0} containers or {0} disks,containers. {0} none takes it away.", helper::CHOOSE);
+        return 2;
+    };
+    if !is_root() {
+        eprintln!("This needs the administrator: run it again with sudo in front.");
+        return 1;
+    }
+    if parts == Parts::default() {
+        remove_helper();
+        println!("The helper is removed.");
+        return 0;
+    }
+    if !Path::new(UNIT).exists() || !Path::new(PROGRAM).exists() {
+        eprintln!("Install Taskbar System HUD first: sudo ./taskbar-system-hud-linux-x64 {INSTALL}");
+        return 1;
+    }
+    if !add_helper(parts) {
+        return 1;
+    }
+    if parts.disks && super::tool::find("smartctl").is_none() {
+        println!("The helper is added, but it cannot read the disks' health until smartctl is installed. It is in the package smartmontools.");
+    } else {
+        println!("The helper is added. Its first findings show within a minute or two.");
+    }
+    if parts.containers && !helper::SOCKETS.iter().any(|s| Path::new(s).exists()) {
+        println!(
+            "Neither Docker nor Podman answers here yet, so it finds no containers. For Podman, turn its socket on:\n  \
+             sudo systemctl enable --now podman.socket"
+        );
+    }
+    0
+}
+
 pub fn uninstall(delete_logs: bool) -> i32 {
     if !is_root() {
         eprintln!("Uninstalling needs the administrator: run it again with sudo in front.");
         return 1;
     }
+    remove_helper();
     if Path::new(UNIT).exists() {
         let _ = run("systemctl", &["disable", "--now", SERVICE]);
         let _ = std::fs::remove_file(UNIT);
@@ -184,6 +254,15 @@ pub fn uninstall(delete_logs: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An update adds the helper again for what it was added for before.
+    #[test]
+    fn the_helpers_choice_outlives_an_update() {
+        for parts in [Parts { disks: true, containers: false }, Parts { disks: true, containers: true }] {
+            assert_eq!(parts_in(&helper::unit_text(parts)), Some(parts));
+        }
+        assert_eq!(parts_in(UNIT_TEXT), None);
+    }
 
     #[test]
     fn an_nvidia_card_opens_only_its_own_devices() {

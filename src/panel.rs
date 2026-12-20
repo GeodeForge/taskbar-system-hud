@@ -32,6 +32,9 @@ const NOTICE_CLICKED: u32 = WM_USER + 5;
 const ROW: i32 = 52;
 const NAME: i32 = 128;
 const GRAPH: i32 = 64;
+/// The column after the graphs: disk activity, uptime and waiting updates, or the button that wakes a computer.
+const DETAIL: i32 = 232;
+const DETAIL_LINES: usize = 3;
 const HEAD: i32 = 34;
 const EDGE: i32 = 10;
 const CORNER: i32 = 8;
@@ -42,6 +45,26 @@ static PINNED: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false);
 /// Where the pin is, in the panel's pixels: left, top, right, bottom.
 static PIN: std::sync::Mutex<(i32, i32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0));
+/// Where each Wake button is, in the same way, and the address in Settings of the computer it wakes.
+type Button = ((i32, i32, i32, i32), String);
+static WAKES: std::sync::Mutex<Vec<Button>> = std::sync::Mutex::new(Vec::new());
+
+/// The computer whose Wake button holds a place in the panel.
+fn wake_at(x: i32, y: i32) -> Option<String> {
+    WAKES.lock().unwrap().iter().find(|((l, t, r, b), _)| (*l..*r).contains(&x) && (*t..*b).contains(&y)).map(|w| w.1.clone())
+}
+/// Whether there is room on the screen for the column after the graphs. Without it the panel is as wide as in 0.3.0.
+static DETAILED: AtomicBool = AtomicBool::new(true);
+/// The computers whose rows are in view, a bit for each by its place.
+static IN_VIEW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The pointer has moved over the panel, or its wheel has turned, so a person is looking at it.
+static LOOKED: AtomicBool = AtomicBool::new(false);
+
+/// What the rows in view show has been seen by a person.
+pub fn looked() {
+    crate::alert::seen(IN_VIEW.load(Ordering::SeqCst));
+}
+
 /// When the panel last closed because another window took the keyboard.
 static LEFT_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// A click on the icon this soon after the panel closed that way is the click that closed it: the taskbar takes the
@@ -67,7 +90,7 @@ pub fn rows(r: &Readings) -> Vec<(usize, Modules)> {
 
 fn want(r: &Readings, modules: Modules) -> Want {
     // The panel writes each computer's name itself.
-    Want { modules, warm: r.warm, graphs: true, tall: true, small: 0, short: 0, named: false }
+    Want { modules, warm: r.warm, graphs: true, tall: true, small: 0, short: 0, mini: 0, named: false }
 }
 
 /// The computers the panel shows at once, until it is made taller or shorter by its edge; the wheel scrolls through the
@@ -132,11 +155,20 @@ fn in_view(r: &Readings) -> (Vec<(usize, Modules)>, usize) {
     (all.iter().skip(first).take(shown_rows()).copied().collect(), all.len())
 }
 
+fn graphs_wide(r: &Readings) -> i32 {
+    rows(r).iter().map(|(_, m)| width(Layout::Full(GRAPH), want(r, *m))).max().unwrap_or(0)
+}
+
+/// Whether the panel with its last column fits across a screen, with the room it keeps from the edges (review040w 5).
+fn detail_fits(r: &Readings, across: i32, scale: f32) -> bool {
+    ((NAME + graphs_wide(r) + DETAIL + EDGE + 16) as f32 * scale) as i32 <= across
+}
+
 /// The panel's size at 100%.
 pub fn size(r: &Readings) -> (i32, i32) {
     let rows = rows(r);
-    let wide = rows.iter().map(|(_, m)| width(Layout::Full(GRAPH), want(r, *m))).max().unwrap_or(0);
-    (NAME + wide + EDGE, HEAD + ROW * rows.len().min(shown_rows()) as i32 + EDGE)
+    let detail = if DETAILED.load(Ordering::SeqCst) { DETAIL } else { 0 };
+    (NAME + graphs_wide(r) + detail + EDGE, HEAD + ROW * rows.len().min(shown_rows()) as i32 + EDGE)
 }
 
 pub struct Panel {
@@ -204,6 +236,7 @@ impl Panel {
         if shown_rows() > fit {
             SHOWN_ROWS.store(fit, Ordering::SeqCst);
         }
+        DETAILED.store(detail_fits(r, work.right - work.left, scale), Ordering::SeqCst);
         let (w, h) = size(r);
         let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
         let gap = (8.0 * scale) as i32;
@@ -229,15 +262,17 @@ impl Panel {
         }
         let mut rect = RECT::default();
         let _ = GetWindowRect(self.hwnd, &mut rect);
-        let (w, h) = size(r);
         // The scale of the screen it is on now: dragged to a screen at another scale, it is made again at that scale
         // (review034 F11).
         let scale = dpi_of(self.hwnd, rect) as f32 / 96.0;
+        let work = work_of(&rect);
+        DETAILED.store(detail_fits(r, work.right - work.left, scale), Ordering::SeqCst);
+        let (w, h) = size(r);
         let drawn_at = self.painter.as_ref().map_or(1.0, |p| p.px(100) as f32 / 100.0);
         let fits = (drawn_at - scale).abs() < 0.01
             && self.painter.as_ref().is_some_and(|p| p.size() == ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32));
         // Also when a screen went away or changed its size under the panel.
-        let on_screen = kept_on(rect, work_of(&rect)) == rect;
+        let on_screen = kept_on(rect, work) == rect;
         if !fits || !on_screen {
             // A computer was added or left: the panel keeps its bottom right corner.
             let near = RECT { left: rect.right - 1, top: rect.bottom + 1, right: rect.right + (8.0 * scale) as i32, bottom: rect.bottom + 2 };
@@ -245,8 +280,10 @@ impl Panel {
         }
         let fresh = r.seq != self.seq || CHANGED.swap(false, Ordering::SeqCst) || !fits;
         self.seq = r.seq;
-        let _ = glide;
         self.draw_with(r, fresh, glide);
+        if LOOKED.swap(false, Ordering::SeqCst) {
+            looked();
+        }
     }
 
     unsafe fn draw(&mut self, r: &Readings, fresh: bool) {
@@ -261,6 +298,8 @@ impl Panel {
         let (rows, all) = in_view(r);
         ALL_ROWS.store(all, Ordering::SeqCst);
         let first = FIRST.load(Ordering::SeqCst);
+        IN_VIEW.store(rows.iter().fold(0, |all, (c, _)| all | 1 << c), Ordering::SeqCst);
+        let detailed = DETAILED.load(Ordering::SeqCst);
         let lines: Vec<Line> = rows
             .iter()
             .enumerate()
@@ -283,6 +322,7 @@ impl Panel {
             let switch = (words_left - p.px(36), p.px(11), words_left - p.px(8), p.px(25));
             pill(p, switch, pinned, palette.accent, soft, palette.on_accent);
             *PIN.lock().unwrap() = (switch.0 - p.px(4), 0, w, p.px(HEAD));
+            WAKES.lock().unwrap().clear();
             for (i, (c, _)) in rows.iter().enumerate() {
                 let top = p.px(HEAD + ROW * i as i32);
                 if i > 0 {
@@ -292,9 +332,22 @@ impl Panel {
                 let name = if *c == 0 { tr("This computer").to_string() } else { computer.label() };
                 let name = crate::paint::cut(&name, 16);
                 p.text(&name, p.px(EDGE + 4), top + p.px(ROW / 2 - 17), None, bold, ink);
-                let quiet = *c > 0 && computer.cpu.last().is_none() && computer.ram.last().is_none();
+                let figures = [&computer.cpu, &computer.ram, &computer.gpu, &computer.down];
+                let quiet = *c > 0 && figures.iter().all(|t| t.last().is_none());
+                let beside = w - p.px(EDGE + DETAIL - 8);
+                if quiet {
+                    let place = if detailed { (beside, false) } else { (w - p.px(EDGE + 4), true) };
+                    wake_button(p, &computer.address, place, top, palette.accent, palette.on_accent, soft);
+                } else if detailed {
+                    let lines = crate::paint::panel_lines(&beside_warnings(computer), &computer.more, DETAIL_LINES);
+                    let first = top + (p.px(ROW) - p.px(15) * lines.len() as i32) / 2;
+                    for (n, (line, warn)) in lines.iter().enumerate() {
+                        let line = p.fit(line, small, p.px(DETAIL - 12));
+                        p.text(&line, beside, first + p.px(15) * n as i32, None, small, if *warn { WARN } else { soft });
+                    }
+                }
                 // Under the name: whether it answers, else a disk in trouble, else its fullest drive's space.
-                let (under, warn) = under_name(computer, quiet);
+                let (under, warn) = under_name(computer, quiet, !detailed);
                 let colour = if warn { WARN } else { soft };
                 p.text(&crate::paint::cut(&under, 20), p.px(EDGE + 4), top + p.px(ROW / 2 + 1), None, small, colour);
             }
@@ -313,26 +366,70 @@ impl Panel {
     }
 }
 
+/// The button that wakes a computer that does not answer, where its hardware address is known. After a press it says
+/// for a minute that the signal was sent, since only the computer's own answer can say more.
+fn wake_button(p: &mut Painter, address: &str, (x, from_right): (i32, bool), top: i32, accent: Rgb, on_accent: Rgb, soft: Rgb) {
+    let small = p.small;
+    if crate::wake::just_sent(address) {
+        p.text(tr("Wake signal sent"), x, top + p.px(ROW / 2 - 8), from_right.then_some(x), small, soft);
+    } else if crate::wake::known(address).is_some() {
+        let words = tr("Wake");
+        let (wide, high) = (p.text_width(words, small) + p.px(24), p.px(24));
+        let y = top + (p.px(ROW) - high) / 2;
+        let left = if from_right { x - wide } else { x };
+        let place = (left, y, left + wide, y + high);
+        p.tile(place, p.px(4), accent, 1.0);
+        p.text(words, left + p.px(12), y + (high - p.px(16)) / 2, None, small, on_accent);
+        WAKES.lock().unwrap().push((place, address.to_string()));
+    }
+}
+
 /// A warm red for a drive nearly full or a disk in trouble, readable on the panel's light and dark paper.
 const WARN: Rgb = (0xd6, 0x27, 0x28);
 
-/// The line under a computer's name in the panel, and whether it warns.
-pub fn under_name(c: &crate::paint::Computer, quiet: bool) -> (String, bool) {
+/// The disks, RAIDs and drives of a computer that need a look, in the panel's words, the one to show under its name
+/// first.
+fn disk_warnings(c: &crate::paint::Computer) -> Vec<String> {
+    let mut found: Vec<String> = c.drives.ailing().chain(c.drives.broken()).map(|d| format!("\u{26a0} {}", d.name)).collect();
+    let mut low: Vec<&crate::drives::Drive> = c.drives.drives.iter().filter(|d| d.low(c.drives.limits)).collect();
+    low.sort_by(|a, b| a.free_percent().total_cmp(&b.free_percent()));
+    found.extend(low.iter().map(|d| space_on(d)));
+    found
+}
+
+/// What else needs a look, for the column beside the graphs: every cause but the one under the name, so that a person
+/// who opens the panel sees all that the triangle stood for (review040w 4).
+fn beside_warnings(c: &crate::paint::Computer) -> Vec<String> {
+    let disks = disk_warnings(c).into_iter().skip(1).map(|w| w.trim_start_matches(['\u{26a0}', ' ']).to_string());
+    disks.chain(c.more.troubled().map(|c| c.name.clone())).collect()
+}
+
+/// The figure before the drive's name, so that a long mount such as /srv/dev-disk-by-uuid-... cuts the name and not the
+/// figure, and no language puts two colons together (review034 F13).
+fn space_on(d: &crate::drives::Drive) -> String {
+    crate::lang::fill("{1} free on {0}", &[&d.name, &crate::sample::fmt_total(d.free)])
+}
+
+/// The line under a computer's name in the panel, and whether it warns. `alone` says that there is no column beside
+/// the graphs, so this line counts all that needs a look.
+pub fn under_name(c: &crate::paint::Computer, quiet: bool, alone: bool) -> (String, bool) {
     if quiet {
         return (tr("Not answering").into(), false);
     }
     // A warning sign before the disk's name, in red, in every language, so that a long name is all that is cut short
     // (review034 F13).
-    if let Some(disk) = c.drives.ailing().next() {
-        return (format!("\u{26a0} {}", disk.name), true);
+    let (disks, others) = (disk_warnings(c), beside_warnings(c));
+    if alone && !others.is_empty() {
+        // How many there are, then the first, as the column beside the graphs has it.
+        let count = others.len() + !disks.is_empty() as usize;
+        let first = disks.first().unwrap_or(&others[0]).trim_start_matches(['\u{26a0}', ' ']);
+        return (if count > 1 { format!("\u{26a0} {count}: {first}") } else { format!("\u{26a0} {first}") }, true);
     }
-    // The figure before the drive's name, so that a long mount such as /srv/dev-disk-by-uuid-... cuts the name and not
-    // the figure, and no language puts two colons together (review034 F13).
-    if let Some(d) = c.drives.fullest() {
-        return (crate::lang::fill("{1} free on {0}", &[&d.name, &crate::sample::fmt_total(d.free)]), d.nearly_full());
+    if let Some(first) = disks.into_iter().next() {
+        return (first, true);
     }
-    // Nothing more to say: the name says the rest.
-    (String::new(), false)
+    // Nothing more to say without a drive: the name says the rest.
+    (c.drives.fullest().map(space_on).unwrap_or_default(), false)
 }
 
 /// A switch: a rounded track, filled when on, with its knob at the right when on.
@@ -397,6 +494,9 @@ pub extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if x >= pin.0 && x < pin.2 && y >= pin.1 && y < pin.3 {
                     PINNED.fetch_xor(true, Ordering::SeqCst);
                     CHANGED.store(true, Ordering::SeqCst);
+                } else if let Some(address) = wake_at(x, y) {
+                    crate::wake::send(&address);
+                    CHANGED.store(true, Ordering::SeqCst);
                 }
                 LRESULT(0)
             }
@@ -408,11 +508,19 @@ pub extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // The panel moves by any place but the pin, and grows by its edge away from the taskbar.
             WM_NCHITTEST => {
                 let mut at = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+                // Asked again when the pointer moves over the panel, and now and then without it moving.
+                static POINTER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+                if POINTER.swap(lp.0, Ordering::SeqCst) != lp.0 {
+                    LOOKED.store(true, Ordering::SeqCst);
+                }
                 let mut rect = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rect);
                 let _ = ScreenToClient(hwnd, &mut at);
                 let pin = *PIN.lock().unwrap();
                 if at.x >= pin.0 && at.x < pin.2 && at.y >= pin.1 && at.y < pin.3 {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                if wake_at(at.x, at.y).is_some() {
                     return LRESULT(HTCLIENT as isize);
                 }
                 let band = (6 * GetDpiForWindow(hwnd).max(96) / 96) as i32;
@@ -468,6 +576,7 @@ pub extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSEWHEEL => {
                 let notches = wheel_steps(&WHEEL_LEFT, ((wp.0 >> 16) & 0xffff) as i16 as isize);
                 let first = FIRST.load(Ordering::SeqCst) as isize - notches;
+                LOOKED.store(true, Ordering::SeqCst);
                 // in_view keeps it short of the end when it next draws.
                 FIRST.store(first.max(0) as usize, Ordering::SeqCst);
                 CHANGED.store(true, Ordering::SeqCst);
@@ -486,6 +595,9 @@ pub struct Tray {
     added: bool,
     icon: Option<HICON>,
     restarted: u32,
+    /// Whether the triangle stands, and when it was last drawn.
+    marked: bool,
+    drawn: std::time::Instant,
 }
 
 impl Tray {
@@ -507,7 +619,7 @@ impl Tray {
         )
         .ok()?;
         let restarted = RegisterWindowMessageW(w!("TaskbarCreated"));
-        Some(Tray { hwnd, added: false, icon: None, restarted })
+        Some(Tray { hwnd, added: false, icon: None, restarted, marked: false, drawn: std::time::Instant::now() })
     }
 
     pub fn restarted_message(&self) -> u32 {
@@ -556,6 +668,18 @@ impl Tray {
         }
     }
 
+    /// While the triangle stands, the icon is drawn again ten times a second, which is smooth enough for a slow pulse
+    /// and little for Explorer to do.
+    pub unsafe fn pulse(&mut self, shared: &std::sync::Mutex<Readings>) {
+        if !self.added || !self.marked || self.drawn.elapsed() < std::time::Duration::from_millis(95) {
+            return;
+        }
+        let mut data = self.data();
+        data.uFlags = NIF_ICON;
+        data.hIcon = self.picture(&shared.lock().unwrap()).unwrap_or_default();
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+
     /// A notice from the icon by the clock, without a sound; Windows holds it back while do-not-disturb is on. A click
     /// on it opens the panel. False when it could not be shown, so that it waits (review034 F8).
     pub unsafe fn notify(&mut self, text: &str) -> bool {
@@ -579,27 +703,13 @@ impl Tray {
     unsafe fn picture(&mut self, r: &Readings) -> Option<HICON> {
         let dpi = crate::taskbar().map_or(96, |t| GetDpiForWindow(t).max(96));
         let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
-        let pixels = bars(r, size);
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size,
-                biHeight: -size,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
-        let mask = CreateBitmap(size, size, 1, 1, None);
-        let made = CreateIconIndirect(&ICONINFO { fIcon: TRUE, hbmMask: mask, hbmColor: color, ..Default::default() });
-        let _ = DeleteObject(color.into());
-        let _ = DeleteObject(mask.into());
-        let icon = made.ok()?;
+        let mut pixels = bars(r, size);
+        self.marked = r.computers.iter().any(|c| !c.trouble.is_empty());
+        self.drawn = std::time::Instant::now();
+        if self.marked {
+            put_mark(&mut pixels, size, crate::mark::icon_now());
+        }
+        let icon = icon_of(&pixels, size)?;
         if let Some(old) = self.icon.replace(icon) {
             let _ = DestroyIcon(old);
         }
@@ -631,7 +741,9 @@ fn put(into: &mut [u16], text: &str) {
 pub fn tip(r: &Readings) -> String {
     let pct = |t: &crate::sample::Track| t.last().map_or("\u{2013}".to_string(), |v| format!("{v:.0}%"));
     let me = &r.computers[0];
-    let mut lines = vec![format!("CPU {} \u{b7} RAM {}{}", pct(&me.cpu), pct(&me.ram), me.gpu.last().map(|g| format!(" \u{b7} GPU {g:.0}%")).unwrap_or_default())];
+    // What the triangle stands for comes first, cut to leave room for the figures.
+    let mut lines: Vec<String> = r.computers.iter().flat_map(|c| &c.trouble).take(1).map(|t| format!("\u{26a0} {}", crate::paint::cut(t, 60))).collect();
+    lines.extend([format!("CPU {} \u{b7} RAM {}{}", pct(&me.cpu), pct(&me.ram), me.gpu.last().map(|g| format!(" \u{b7} GPU {g:.0}%")).unwrap_or_default())]);
     if let Some((down, up)) = me.net_detail {
         lines.push(format!("\u{2193} {}  \u{2191} {}", fmt_rate(down), fmt_rate(up)));
     }
@@ -651,6 +763,37 @@ pub fn tip(r: &Readings) -> String {
     text
 }
 
+/// A Windows icon of these premultiplied pixels. An icon's colours are plain, not premultiplied: Windows multiplies
+/// them itself, so handing them over as they are showed every half-clear part too dark.
+unsafe fn icon_of(pixels: &[u32], size: i32) -> Option<HICON> {
+    let plain = |v: u32| {
+        let a = v >> 24;
+        let part = |shift: u32| ((v >> shift & 255) * 255 + a / 2).checked_div(a).unwrap_or(0).min(255) << shift;
+        a << 24 | part(16) | part(8) | part(0)
+    };
+    let pixels: Vec<u32> = pixels.iter().map(|v| plain(*v)).collect();
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let color = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
+    let mask = CreateBitmap(size, size, 1, 1, None);
+    let made = CreateIconIndirect(&ICONINFO { fIcon: TRUE, hbmMask: mask, hbmColor: color, ..Default::default() });
+    let _ = DeleteObject(color.into());
+    let _ = DeleteObject(mask.into());
+    made.ok()
+}
+
 /// The icon's picture, premultiplied, top row first: a bar for CPU, RAM and, if there is one, the GPU, each filled to
 /// its figure, in the heat colours when a temperature is shown.
 pub fn bars(r: &Readings, size: i32) -> Vec<u32> {
@@ -664,7 +807,7 @@ pub fn bars(r: &Readings, size: i32) -> Vec<u32> {
     let gap = (size / 16).max(1);
     let bar = (size - gap * (n + 1)) / n;
     let left = (size - (bar * n + gap * (n - 1))) / 2;
-    let track: Rgb = if r.light { (0, 0, 0) } else { (255, 255, 255) };
+    let (track, faint) = crate::paint::bar_grey(r.light);
     let mut pixels = vec![0u32; (size * size) as usize];
     let put = |pixels: &mut Vec<u32>, x: i32, y: i32, (red, green, blue): Rgb, alpha: f32| {
         let a = alpha.clamp(0.0, 1.0);
@@ -682,12 +825,32 @@ pub fn bars(r: &Readings, size: i32) -> Vec<u32> {
                 if lit {
                     put(&mut pixels, x, y, color, 1.0);
                 } else {
-                    put(&mut pixels, x, y, track, 0.28);
+                    put(&mut pixels, x, y, track, faint);
                 }
             }
         }
     }
     pixels
+}
+
+/// The triangle in the icon's top right corner, half the icon wide, over what is there, as strongly as given.
+pub fn put_mark(pixels: &mut [u32], size: i32, strength: f32) {
+    let wide = size as f32 / 2.0;
+    let left = size as f32 - wide;
+    for y in 0..(wide * crate::mark::TALL).ceil() as i32 {
+        for x in left as i32..size {
+            let (gold, edge) = crate::mark::cover(x as f32 + 0.5 - left, y as f32 + 0.5, wide);
+            let (gold, edge) = (gold * strength, edge * strength);
+            let keep = 1.0 - gold - edge;
+            let v = &mut pixels[(y * size + x) as usize];
+            let part = |shift: u32, g: u8, e: u8| {
+                let under = (*v >> shift & 255) as f32;
+                ((under * keep + g as f32 * gold + e as f32 * edge).round() as u32).min(255) << shift
+            };
+            let (g, e) = (crate::mark::GOLD, crate::mark::OUTLINE);
+            *v = part(24, 255, 255) | part(16, g.0, e.0) | part(8, g.1, e.1) | part(0, g.2, e.2);
+        }
+    }
 }
 
 pub extern "system" fn on_tray_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -752,7 +915,7 @@ mod tests {
         }
         let mut c = crate::paint::Computer::default();
         c.drives.drives = vec![crate::drives::Drive { name: "/srv/dev-disk-by-uuid-0123456789abcdef".into(), total: 1000, free: 400 }];
-        let (line, _) = under_name(&c, false);
+        let (line, _) = under_name(&c, false, false);
         assert!(line.chars().take(20).collect::<String>().contains(" free on "), "{line}");
     }
 
@@ -794,7 +957,7 @@ mod tests {
         assert_eq!(rows(&r).iter().map(|r| r.0).collect::<Vec<_>>(), [0, 2]);
         let (w, h) = size(&r);
         assert_eq!(h, HEAD + 2 * ROW + EDGE);
-        assert!(w > NAME + 200 && w < 700, "{w}");
+        assert!(w > NAME + DETAIL + 200 && w < 900, "{w}");
         let note = tip(&r);
         assert!(note.starts_with("CPU 50% \u{b7} RAM 25%") && note.contains("a-rather-long-c\u{2026}: CPU 7%"), "{note}");
         let mut many = r.clone();
@@ -804,6 +967,163 @@ mod tests {
         }
         many.computers[0].net_detail = Some((1e6, 2e5));
         assert!(tip(&many).encode_utf16().count() <= 127);
+    }
+
+    /// review040w 4: every cause that the triangle stands for is named in the panel, with the column and without it.
+    #[test]
+    fn r040_the_panel_names_every_cause() {
+        use crate::drives::{Disk, Drive, Health};
+        use crate::more::{Container, Standing};
+        let gb = 1u64 << 30;
+        let mut c = crate::paint::Computer::default();
+        c.drives.drives = vec![Drive { name: "C:".into(), total: 1000 * gb, free: 200 * gb }, Drive { name: "D:".into(), total: 60 * gb, free: 14 * gb }];
+        assert_eq!(under_name(&c, false, false), ("14.0 GB free on D:".to_string(), true));
+        assert!(beside_warnings(&c).is_empty());
+        c.drives.drives[0].free = 100 * gb;
+        c.drives.disks = vec![Disk { name: "WD Red".into(), health: Health::Warning }];
+        c.more.containers = vec![Container { name: "web".into(), standing: Standing::Failed }, Container { name: "old".into(), standing: Standing::Stopped }];
+        assert_eq!(under_name(&c, false, false).0, "\u{26a0} WD Red");
+        assert_eq!(beside_warnings(&c), ["100.0 GB free on C:", "14.0 GB free on D:", "web"]);
+        assert_eq!(under_name(&c, false, true), ("\u{26a0} 4: WD Red".to_string(), true));
+        c.drives = Default::default();
+        assert_eq!(under_name(&c, false, true), ("\u{26a0} web".to_string(), true));
+        assert_eq!(under_name(&c, false, false), (String::new(), false));
+    }
+
+    /// review040w 5: the column goes where the screen has no room for it.
+    #[test]
+    fn r040_the_panel_fits_narrow_screens() {
+        let mut r = readings();
+        r.everyone = Modules(0b1111 | crate::remote::bits(0) | crate::remote::gpu_bit(0));
+        for (across, scale, fits) in [(1920, 1.0, true), (1920, 2.0, true), (1080, 1.5, false), (1200, 1.5, false), (1440, 2.0, false), (1280, 1.5, false)] {
+            assert_eq!(detail_fits(&r, across, scale), fits, "{across} at {scale}");
+            assert!(fits || ((NAME + graphs_wide(&r) + EDGE) as f32 * scale) as i32 <= across, "{across} at {scale}");
+        }
+    }
+
+    /// Each figure of the column fits it in every language, with the longest values it can have; in English a restart
+    /// and the updates fit on one line too.
+    #[test]
+    fn the_column_after_the_graphs_holds_its_words() {
+        use crate::lang::Lang;
+        for dpi in [96u32, 144, 168] {
+            let room = (DETAIL - 12) * dpi as i32 / 96;
+            let painter = unsafe { Painter::new(8, 8, dpi as f32 / 96.0) }.unwrap();
+            let small = painter.small;
+            for lang in Lang::ALL {
+                let put = |text: &'static str, with: &[&dyn std::fmt::Display]| lang.fill(text, with);
+                let mut lines = vec![
+                    put("Disk: read {0}, write {1}", &[&"888 MB/s", &"888 MB/s"]),
+                    put("Up {0} d {1} h", &[&888, &23]),
+                    put("Updates waiting: {0}", &[&888]),
+                    put("Containers stopped: {0}", &[&88]),
+                    lang.tr("Restart needed").to_string(),
+                ];
+                if lang == Lang::En {
+                    lines.push(format!("{} \u{b7} {}", lines[4], lines[2]));
+                }
+                for line in lines {
+                    let wide = painter.text_width(&line, small);
+                    assert!(wide <= room, "{dpi} {lang:?} {line}: {wide} in {room}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "writes a picture of the panel; set PANEL_PICTURE"]
+    fn panel_picture() {
+        use crate::more::{Container, More, Standing};
+        let mut r = Readings::default();
+        for (k, c) in r.computers.iter_mut().enumerate().take(4) {
+            for i in 0..80 {
+                let v = 35.0 + 20.0 * (i as f64 / 6.0 + k as f64).sin();
+                let some = (k != 3).then_some(v);
+                c.cpu.push(some);
+                c.ram.push(some.map(|v| v * 0.7 + 20.0));
+                c.gpu.push(some.filter(|_| k < 2));
+                c.net.push(some.map(|v| v * 3e4));
+                c.down.push(some.map(|v| v * 2e4));
+                c.up.push(some.map(|v| v * 1e4));
+            }
+            c.net_detail = (k != 3).then_some((8e5, 3e5));
+            c.host = Some(["", "media", "nas", "laptop"][k].into());
+            c.address = format!("192.0.2.{k}:8770");
+            c.drives.drives = vec![crate::drives::Drive { name: "C:".into(), total: 500 << 30, free: 210 << 30 }];
+        }
+        r.computers[0].more = More { uptime: Some(273_000), disk: Some((3.2e6, 1.1e6)), updates: Some(2), ..Default::default() };
+        r.computers[1].more = More { uptime: Some(4_000_000), disk: Some((1.2e8, 0.0)), updates: Some(14), restart: true, containers: vec![Container { name: "jellyfin".into(), standing: Standing::Restarting }], mac: None, blind: vec![] };
+        r.computers[2].more = More { uptime: Some(4000), disk: Some((0.0, 4e4)), ..Default::default() };
+        crate::wake::keep_for_test("192.0.2.3:8770", [0, 1, 2, 3, 4, 5]);
+        // Several things at once on one computer, and the panel of a narrow screen.
+        r.computers[1].drives.drives = vec![
+            crate::drives::Drive { name: "/".into(), total: 60 << 30, free: 9 << 30 },
+            crate::drives::Drive { name: "/srv/media".into(), total: 8000 << 30, free: 700 << 30 },
+        ];
+        DETAILED.store(std::env::var("PANEL_NARROW").is_err(), Ordering::SeqCst);
+        let bits = crate::remote::bits;
+        r.everyone = Modules(0b1111 | bits(0) | crate::remote::gpu_bit(0) | bits(1) | bits(2));
+        r.light = std::env::var("PANEL_LIGHT").is_ok();
+        let scale: f32 = std::env::var("WIDGET_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        let (w, h) = size(&r);
+        let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
+        let mut panel = Panel { hwnd: HWND::default(), painter: unsafe { Painter::new(w, h, scale) }, seq: 0 };
+        unsafe { panel.draw(&r, true) };
+        std::fs::write(std::env::var("PANEL_PICTURE").unwrap(), panel.painter.unwrap().picture(0x808080)).unwrap();
+    }
+
+    /// The triangle covers the icon's top right corner, half its width, and fades without leaving anything behind.
+    #[test]
+    fn the_triangle_sits_in_the_icons_corner() {
+        for size in [16, 20, 24, 28, 32] {
+            let plain = bars(&readings(), size);
+            let mut marked = plain.clone();
+            put_mark(&mut marked, size, 1.0);
+            let changed: Vec<(i32, i32)> = (0..size * size).filter(|i| plain[*i as usize] != marked[*i as usize]).map(|i| (i % size, i / size)).collect();
+            assert!(changed.len() as i32 > size * size / 16, "{size}");
+            assert!(changed.iter().all(|(x, y)| *x >= size / 2 && *y <= size / 2), "{size}: {changed:?}");
+            let gold = marked[(size / 8 * size + size * 3 / 4) as usize];
+            assert!(gold >> 16 & 255 > 200 && gold & 255 < 60, "{size}: {gold:x}");
+            let mut none = plain.clone();
+            put_mark(&mut none, size, 0.0);
+            assert_eq!(none, plain);
+        }
+        let mut r = readings();
+        r.computers[2].trouble = vec!["nas: the RAID md0 is missing a disk or is not running.".into()];
+        assert!(tip(&r).starts_with("\u{26a0} nas: the RAID md0") && tip(&r).contains("CPU 50%") && tip(&r).encode_utf16().count() <= 127);
+    }
+
+    /// Windows paints the icon on a dark and a light taskbar: the grey that shows is the grey of the mini bars.
+    #[test]
+    fn the_icons_grey_as_windows_paints_it() {
+        for light in [false, true] {
+            let mut r = readings();
+            r.light = light;
+            let size = 16;
+            let paper: u32 = if light { 0xee } else { 0x1c };
+            let shown = unsafe {
+                let icon = icon_of(&bars(&r, size), size).unwrap();
+                let dc = CreateCompatibleDC(None);
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: size, biHeight: -size, biPlanes: 1, biBitCount: 32, ..Default::default() },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let map = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                let all = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
+                all.fill(0xff00_0000 | paper * 0x010101);
+                let old = SelectObject(dc, map.into());
+                DrawIconEx(dc, 0, 0, icon, size, size, 0, None, DI_NORMAL).unwrap();
+                let _ = GdiFlush();
+                let found = all[(size + 3) as usize] & 255;
+                SelectObject(dc, old);
+                let _ = (DeleteObject(map.into()), DeleteDC(dc), DestroyIcon(icon));
+                found
+            };
+            let (grey, faint) = crate::paint::bar_grey(light);
+            let mini = (grey.0 as f32 * faint + paper as f32 * (1.0 - faint)).round() as u32;
+            assert!(shown.abs_diff(mini) <= 1, "light {light}: the icon shows {shown}, a mini bar {mini}");
+        }
     }
 
     /// The icon's bars: CPU half full, RAM a quarter, and no GPU bar without a GPU.

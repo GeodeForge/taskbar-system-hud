@@ -1,5 +1,6 @@
 //! What the settings and the log window have in common: colours that follow Windows, fonts, and buttons drawn in them.
 
+use crate::smooth::rounded;
 use crate::read_number;
 use windows::core::{w, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -291,23 +292,13 @@ impl Look {
             let (w, h) = (self.px(40), self.px(20));
             let top = (area.top + area.bottom - h) / 2;
             let track = if on { p.accent } else { mix(p.paper, p.soft, if hot { 0.18 } else { 0.0 }) };
-            let brush = CreateSolidBrush(gdi(track));
-            let pen = CreatePen(PS_SOLID, 1, gdi(if on { p.accent } else if hot { p.ink } else { p.soft }));
-            let (old_brush, old_pen) = (SelectObject(dc, brush.into()), SelectObject(dc, pen.into()));
-            let _ = RoundRect(dc, area.left, top, area.left + w, top + h, h, h);
-            let knob = CreateSolidBrush(gdi(if on { p.on_accent } else if hot { p.ink } else { p.soft }));
-            let none = CreatePen(PS_NULL, 0, COLORREF(0));
-            SelectObject(dc, knob.into());
-            SelectObject(dc, none.into());
+            let edge = if on { p.accent } else if hot { p.ink } else { p.soft };
+            rounded(dc, RECT { left: area.left, top, right: area.left + w, bottom: top + h }, track, Some((edge, 1)), h);
+            let knob = if on { p.on_accent } else if hot { p.ink } else { p.soft };
             let size = self.px(12);
             let x = if on { area.left + w - self.px(4) - size } else { area.left + self.px(4) };
             let y = top + (h - size) / 2;
-            let _ = Ellipse(dc, x, y, x + size, y + size);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            for object in [brush.0, pen.0, knob.0, none.0] {
-                let _ = DeleteObject(HGDIOBJ(object));
-            }
+            rounded(dc, RECT { left: x, top: y, right: x + size, bottom: y + size }, knob, None, size);
             SetTextColor(dc, gdi(if off { p.soft } else { p.ink }));
             area.left += w + self.px(12);
             DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_LEFT | cues);
@@ -321,24 +312,15 @@ impl Look {
             let last = next_style & WS_GROUP.0 as i32 != 0 || next_style & BS_TYPEMASK != BS_AUTORADIOBUTTON || next_style & BS_PUSHLIKE == 0;
             let corner = self.px(8);
             let face = if on { p.accent } else { mix(p.paper, p.ink, if down { 0.12 } else if hot { 0.06 } else { 0.0 }) };
-            let brush = CreateSolidBrush(gdi(face));
-            let pen = CreatePen(PS_SOLID, 1, gdi(if on { p.accent } else { p.edge }));
-            let (old_brush, old_pen) = (SelectObject(dc, brush.into()), SelectObject(dc, pen.into()));
             let left = if first { area.left } else { area.left - corner };
             let right = if last { area.right } else { area.right + corner };
-            let _ = RoundRect(dc, left, area.top, right, area.bottom, corner, corner);
+            let edge = if on { p.accent } else { p.edge };
+            rounded(dc, RECT { left, right, ..area }, face, Some((edge, 1)), corner);
             if !first {
-                let edge = CreatePen(PS_SOLID, 1, gdi(p.edge));
-                SelectObject(dc, edge.into());
-                let _ = MoveToEx(dc, area.left, area.top, None);
-                let _ = LineTo(dc, area.left, area.bottom);
-                SelectObject(dc, pen.into());
-                let _ = DeleteObject(edge.into());
+                let line = CreateSolidBrush(gdi(p.edge));
+                FillRect(dc, &RECT { right: area.left + 1, ..area }, line);
+                let _ = DeleteObject(line.into());
             }
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            let _ = DeleteObject(brush.into());
-            let _ = DeleteObject(pen.into());
             SelectObject(dc, self.text.into());
             SetTextColor(dc, gdi(if on { p.on_accent } else if off { p.soft } else { p.ink }));
             DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_CENTER | cues);
@@ -373,15 +355,7 @@ impl Look {
             let (face, ink) = if strong { (p.accent, p.on_accent) } else { (p.paper, if off { p.soft } else { p.ink }) };
             let face = mix(face, ink, if down { 0.18 } else if hot { 0.08 } else { 0.0 });
             FillRect(dc, &area, ground);
-            let brush = CreateSolidBrush(gdi(face));
-            let pen = CreatePen(PS_SOLID, 1, gdi(if strong { face } else { p.edge }));
-            let (old_brush, old_pen) = (SelectObject(dc, brush.into()), SelectObject(dc, pen.into()));
-            let corner = self.px(6);
-            let _ = RoundRect(dc, area.left, area.top, area.right, area.bottom, corner, corner);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            let _ = DeleteObject(brush.into());
-            let _ = DeleteObject(pen.into());
+            rounded(dc, area, face, Some((if strong { face } else { p.edge }, 1)), self.px(6));
             SetTextColor(dc, gdi(ink));
             DrawTextW(dc, &mut words[..length], &mut area, DT_SINGLELINE | DT_VCENTER | DT_CENTER | cues);
             let _ = InflateRect(&mut area, -self.px(3), -self.px(3));

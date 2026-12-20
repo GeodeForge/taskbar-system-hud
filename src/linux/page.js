@@ -5,6 +5,19 @@
 // English form. The translations were made by machine, and the page says so. Kept as plain JSON for the test in lang.rs.
 const WORDS = {
  "zh": {
+  "Contact us": "联系我们",
+  "the helper is not running": "辅助程序没有运行",
+  "{0}: health cannot be read": "{0}：无法读取健康状况",
+  "disk health cannot be read": "无法读取磁盘健康状况",
+  "Docker or Podman does not answer": "Docker 或 Podman 没有响应",
+  "Up {0} d {1} h": "已运行 {0} 天 {1} 小时",
+  "Up {0} h {1} min": "已运行 {0} 小时 {1} 分钟",
+  "Disk: read {0}, write {1}": "磁盘：读取 {0}，写入 {1}",
+  "Updates waiting: {0}": "待安装的更新：{0}",
+  "Restart needed": "需要重启",
+  "Containers stopped: {0}": "已停止的容器：{0}",
+  "Needs a look: {0}": "需要查看：{0}",
+  "Top speed {0}": "最高网速 {0}",
   "Reading…": "正在读取…",
   "Download": "下载",
   "Upload": "上传",
@@ -41,6 +54,19 @@ const WORDS = {
   "The computer is not answering.": "这台电脑没有响应。"
  },
  "es": {
+  "Contact us": "Contacto",
+  "the helper is not running": "el ayudante no está en marcha",
+  "{0}: health cannot be read": "{0}: no se puede leer su estado",
+  "disk health cannot be read": "no se puede leer el estado de los discos",
+  "Docker or Podman does not answer": "Docker o Podman no responde",
+  "Up {0} d {1} h": "Encendido {0} d {1} h",
+  "Up {0} h {1} min": "Encendido {0} h {1} min",
+  "Disk: read {0}, write {1}": "Disco: lee {0}, escribe {1}",
+  "Updates waiting: {0}": "Actualizaciones pendientes: {0}",
+  "Restart needed": "Hay que reiniciar",
+  "Containers stopped: {0}": "Contenedores detenidos: {0}",
+  "Needs a look: {0}": "Conviene revisar: {0}",
+  "Top speed {0}": "Velocidad máxima {0}",
   "Reading…": "Leyendo…",
   "Download": "Descarga",
   "Upload": "Subida",
@@ -77,6 +103,19 @@ const WORDS = {
   "The computer is not answering.": "El equipo no responde."
  },
  "de": {
+  "Contact us": "Kontakt",
+  "the helper is not running": "der Helfer läuft nicht",
+  "{0}: health cannot be read": "{0}: Zustand nicht lesbar",
+  "disk health cannot be read": "Zustand der Festplatten nicht lesbar",
+  "Docker or Podman does not answer": "Docker oder Podman antwortet nicht",
+  "Up {0} d {1} h": "Läuft seit {0} T. {1} Std.",
+  "Up {0} h {1} min": "Läuft seit {0} Std. {1} Min.",
+  "Disk: read {0}, write {1}": "Festplatte: liest {0}, schreibt {1}",
+  "Updates waiting: {0}": "Wartende Updates: {0}",
+  "Restart needed": "Neustart nötig",
+  "Containers stopped: {0}": "Gestoppte Container: {0}",
+  "Needs a look: {0}": "Bitte ansehen: {0}",
+  "Top speed {0}": "Höchstgeschwindigkeit {0}",
   "Reading…": "Wird gelesen…",
   "Download": "Download",
   "Upload": "Upload",
@@ -113,6 +152,19 @@ const WORDS = {
   "The computer is not answering.": "Der Computer antwortet nicht."
  },
  "fr": {
+  "Contact us": "Nous contacter",
+  "the helper is not running": "l'assistant ne tourne pas",
+  "{0}: health cannot be read": "{0} : son état ne peut pas être lu",
+  "disk health cannot be read": "l'état des disques ne peut pas être lu",
+  "Docker or Podman does not answer": "Docker ou Podman ne répond pas",
+  "Up {0} d {1} h": "Allumé depuis {0} j {1} h",
+  "Up {0} h {1} min": "Allumé depuis {0} h {1} min",
+  "Disk: read {0}, write {1}": "Disque : lit {0}, écrit {1}",
+  "Updates waiting: {0}": "Mises à jour en attente : {0}",
+  "Restart needed": "Redémarrage nécessaire",
+  "Containers stopped: {0}": "Conteneurs arrêtés : {0}",
+  "Needs a look: {0}": "À vérifier : {0}",
+  "Top speed {0}": "Débit maximal {0}",
   "Reading…": "Lecture…",
   "Download": "Réception",
   "Upload": "Envoi",
@@ -149,6 +201,19 @@ const WORDS = {
   "The computer is not answering.": "L'ordinateur ne répond pas."
  },
  "ja": {
+  "Contact us": "お問い合わせ",
+  "the helper is not running": "ヘルパーが動作していません",
+  "{0}: health cannot be read": "{0}: 状態を読み取れません",
+  "disk health cannot be read": "ディスクの状態を読み取れません",
+  "Docker or Podman does not answer": "Docker または Podman が応答しません",
+  "Up {0} d {1} h": "稼働 {0} 日 {1} 時間",
+  "Up {0} h {1} min": "稼働 {0} 時間 {1} 分",
+  "Disk: read {0}, write {1}": "ディスク: 読み取り {0}、書き込み {1}",
+  "Updates waiting: {0}": "待機中の更新: {0}",
+  "Restart needed": "再起動が必要",
+  "Containers stopped: {0}": "停止中のコンテナー: {0}",
+  "Needs a look: {0}": "要確認: {0}",
+  "Top speed {0}": "最高速度 {0}",
   "Reading…": "読み込み中…",
   "Download": "ダウンロード",
   "Upload": "アップロード",
@@ -223,6 +288,7 @@ let hover = null;
 let fetching = 0;
 let heatShown = false;   // whether this computer has shown a processor temperature since the page opened
 let gpuShown = false;    // whether it has reported a graphics processor
+let topSpeed = null;     // the top download speed, while its check is on
 const shown = (x) => !x.optional || gpuShown;
 const LONGEST = 366 * 86400;
 
@@ -313,6 +379,7 @@ function draw() {
           const i = column(k); if (i >= 0 && row[i] != null) most = Math.max(most, row[i]);
         }
       }
+      if (c.rate && topSpeed != null) most = Math.max(most, topSpeed);
       most = c.rate ? Math.max(most * 1.1, 1024) : Math.max(Math.ceil(most / 10) * 10, 10);
     }
     const y = (v) => bottom - (v / most) * (bottom - top);
@@ -333,6 +400,14 @@ function draw() {
       const t = from + ((to - from) * k) / ticks;
       g.textAlign = k === 0 ? "left" : k === ticks ? "right" : "center";
       g.fillText(when(t, withDate), x(t), bottom + 4);
+    }
+    if (c.rate && topSpeed != null) {
+      // Dotted, so it is told from the lines by more than its colour.
+      g.strokeStyle = css("--ink2");
+      g.setLineDash([2, 4]);
+      const yy = Math.round(y(topSpeed)) + 0.5;
+      g.beginPath(); g.moveTo(left, yy); g.lineTo(right, yy); g.stroke();
+      g.setLineDash([]);
     }
     const step = data.step || 1;
     let any = false;
@@ -525,6 +600,32 @@ function table() {
   holder.replaceChildren(t);
 }
 
+/** What the tiles do not show: uptime, disk activity, waiting updates and stopped containers, as far as it is known. */
+function more(n) {
+  const said = [];
+  if (n.uptime != null) {
+    const days = Math.floor(n.uptime / 86400), hours = Math.floor((n.uptime % 86400) / 3600), minutes = Math.floor((n.uptime % 3600) / 60);
+    said.push(days > 0 ? tr("Up {0} d {1} h", days, hours) : tr("Up {0} h {1} min", hours, minutes));
+  }
+  if (n.diskRead != null) said.push(tr("Disk: read {0}, write {1}", rate(n.diskRead), rate(n.diskWrite)));
+  if (n.updates > 0) said.push(tr("Updates waiting: {0}", n.updates));
+  if (n.restart) said.push(tr("Restart needed"));
+  const stopped = (n.containers || []).filter((c) => c.state === "stopped").map((c) => c.name);
+  if (stopped.length) said.push(tr("Containers stopped: {0}", stopped.length > 5 ? stopped.length : stopped.join(", ")));
+  return said;
+}
+
+/** The names of what is in trouble, by the same marks as the alerts (drives.rs). */
+function trouble(n) {
+  const low = (n.drives || []).filter((d) => d.low);
+  const ill = [...(n.disks || []), ...(n.arrays || [])].filter((d) => d.health !== "good");
+  const failed = (n.containers || []).filter((c) => c.state !== "stopped");
+  const blind = { disks: tr("disk health cannot be read"), containers: tr("Docker or Podman does not answer") };
+  blind.helper = tr("the helper is not running");
+  const unseen = (b) => blind[b] || (b.startsWith("disk ") ? tr("{0}: health cannot be read", b.slice(5)) : "");
+  return [...(n.blind || []).map(unseen).filter(Boolean), ...low.map((d) => `${d.name} (${gb(d.free)} GB)`), ...ill.map((d) => d.name), ...failed.map((c) => c.name)];
+}
+
 async function tick() {
   try {
     const n = await get("/now");
@@ -542,6 +643,11 @@ async function tick() {
     $("t-ram").textContent = percent(n.ram);
     $("t-ram2").textContent = n.ramTotal ? tr("{0} of {1} GB", gb(n.ramUsed), gb(n.ramTotal)) : " ";
     $("t-down").textContent = rate(n.down);
+    topSpeed = n.netTop ?? null;
+    $("t-top").textContent = topSpeed == null ? " " : tr("Top speed {0}", rate(topSpeed));
+    $("more").textContent = more(n).join(" · ");
+    const look = trouble(n);
+    $("trouble").textContent = look.length ? "⚠ " + tr("Needs a look: {0}", look.join(", ")) : "";
     $("t-up").textContent = rate(n.up);
     document.title = `${n.host || "Taskbar System HUD"} · CPU ${percent(n.cpu)}`;
   } catch (_) { $("about").textContent = tr("The computer is not answering."); }

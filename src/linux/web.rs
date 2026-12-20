@@ -180,7 +180,7 @@ fn now_json(shared: &Shared) -> String {
     let gpu = now.gpu;
     let (gpu_used, gpu_total) = gpu.and_then(|g| g.memory).map_or((None, None), |(u, t)| (Some(u as f64), Some(t as f64)));
     format!(
-        r#"{{"version":"{}","host":{},"at":{at},"cpu":{},"ram":{},"ramUsed":{},"ramTotal":{},"cpuHeat":{},"gpu":{},"gpuUsed":{},"gpuTotal":{},"gpuHeat":{},"gpuBuiltIn":{},"down":{},"up":{},"processes":{},"processor":{},"memory":{},"connection":{},{}}}"#,
+        r#"{{"version":"{}","host":{},"at":{at},"cpu":{},"ram":{},"ramUsed":{},"ramTotal":{},"cpuHeat":{},"gpu":{},"gpuUsed":{},"gpuTotal":{},"gpuHeat":{},"gpuBuiltIn":{},"down":{},"up":{},"processes":{},"netTop":{},"processor":{},"memory":{},"connection":{},{},{}}}"#,
         env!("CARGO_PKG_VERSION"),
         text(&Some(state.host.clone())),
         value(now.cpu),
@@ -196,10 +196,12 @@ fn now_json(shared: &Shared) -> String {
         value(down),
         value(up),
         value(now.processes.map(f64::from)),
+        value(now.top),
         text(&state.processor),
         text(&state.memory),
         text(&state.connection),
         crate::drives::json(&crate::drives::latest()),
+        crate::more::json(&crate::more::latest()),
     )
 }
 

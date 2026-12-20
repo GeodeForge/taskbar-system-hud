@@ -286,7 +286,7 @@ pub fn fmt_rate(bytes_per_second: f64) -> String {
 }
 
 pub fn fmt_total(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    crate::drives::written(bytes)
 }
 
 #[cfg(test)]

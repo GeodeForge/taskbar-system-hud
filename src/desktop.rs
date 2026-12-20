@@ -290,7 +290,8 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
     let mut other_gpu = [false; remote::MOST];
     // Whether each listed computer has answered since the meters started or its address changed, and the alerts' clock.
     let mut answered = [false; remote::MOST];
-    let mut watch = crate::alert::Watch::default();
+    let mut quiet = [0u32; remote::MOST];
+    let mut watch = crate::alert::Watch::open(0);
     let started = Instant::now();
     let mut other_address: [String; remote::MOST] = Default::default();
     let mut next = Instant::now();
@@ -363,6 +364,7 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
         let ram_on = ram.filter(|_| modules.has(RAM));
         let gpu_on = graphics.filter(|_| modules.has(GPU));
         let net_shared = net.filter(|_| modules.has(NET) && !testing);
+        let shared_top = shared.lock().unwrap().net_top.filter(|_| modules.has(NET));
         crate::share::set(crate::share::Now {
             cpu: cpu.filter(|_| modules.has(CPU)),
             cpu_heat: cpu_heat.filter(|_| cpu_heat_shown),
@@ -377,8 +379,10 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
             down: net_shared.map(|n| n.0),
             up: net_shared.map(|n| n.1),
             processes: processes.filter(|_| modules.has(CPU)).map(f64::from),
+            top: shared_top,
         });
         let wanted_list = remote::saved();
+        let drive_limits = crate::drives::saved_limits();
         let own_show = remote::own_show();
         let others: Vec<Option<remote::Reading>> = (0..remote::MOST).map(|k| remote::latest(k, &wanted_list[k].address)).collect();
         // One more after logging was turned off, so that the log closes its file.
@@ -456,10 +460,9 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
             s.gaps = free;
         }
         s.spot = remote::spot();
-        // Each other computer's meters keep their places while its address is saved, so the bar does not jump when
-        // it goes quiet for a moment.
-        let mut other_bits = 0u128;
-        let (mut small, mut panel_only) = (0u128, 0u128);
+        // Each other computer's meters keep their places when it goes quiet for a moment, so the bar does not jump. One
+        // that stays quiet leaves the taskbar until it answers again.
+        let mut theirs = Theirs::default();
         for k in 0..remote::MOST {
             let wanted = &wanted_list[k];
             let address_wanted = remote::parse(&wanted.address).is_some();
@@ -468,6 +471,7 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
                 seen_heat &= !(1 << remote::first_meter(k) | 1 << (remote::first_meter(k) + 2));
                 other_gpu[k] = false;
                 answered[k] = false;
+                quiet[k] = 0;
                 s.computers[k + 1] = Default::default();
             }
             let other = others[k].as_ref();
@@ -484,26 +488,25 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
             c.gpu_detail = other.and_then(|o| Some(sample::Memory { used: o.gpu_used? as u64, total: o.gpu_total? as u64 }));
             c.ram_detail = other.and_then(|o| Some(sample::Memory { used: o.ram_used? as u64, total: o.ram_total? as u64 }));
             c.net_detail = other.and_then(|o| Some((o.down?, o.up?)));
+            c.net_top = other.and_then(|o| o.top);
             c.host = other.map(|o| o.host.clone()).or_else(|| c.host.clone().filter(|_| address_wanted));
             c.cpu_heat = other.and_then(|o| show(o.cpu_heat?, None));
             c.gpu_heat = other.and_then(|o| show(o.gpu_heat?, None));
-            // Kept while it is silent, so a notice can still say how full a drive was.
+            // The drives are kept while it is silent, so a notice can still say how full one was. The rest would be old
+            // figures beside no figures (review040w 9).
+            c.more = other.map(|o| o.more.clone()).unwrap_or_default();
             if let Some(o) = other {
                 c.drives = o.drives.clone();
             }
+            c.drives.limits = crate::drives::limits_of(&drive_limits, &wanted.address);
             answered[k] |= other.is_some();
+            quiet[k] = if other.is_some() { 0 } else { quiet[k].saturating_add(1) };
             if address_wanted {
                 let bits = remote::bits(k) | if other_gpu[k] { remote::gpu_bit(k) } else { 0 };
-                match wanted.show {
-                    remote::Show::Panel => panel_only |= bits,
-                    remote::Show::Small => {
-                        small |= bits;
-                        other_bits |= bits;
-                    }
-                    remote::Show::Graphs => other_bits |= bits,
-                }
+                theirs.add(wanted.show, bits, quiet[k] >= GONE_AFTER);
             }
         }
+        let Theirs { bar: other_bits, small, mut mini, panel: panel_only } = theirs;
         for m in 0..METERS {
             if s.heat(m).is_some() {
                 seen_heat |= 1 << m;
@@ -516,20 +519,46 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
         let (on_bar, mine_small, mine_panel) = match own_show {
             remote::Show::Graphs => (mine, 0, 0),
             remote::Show::Small => (mine, mine, 0),
+            remote::Show::Mini => {
+                mini |= mine;
+                (mine, 0, 0)
+            }
             remote::Show::Panel => (0, 0, mine),
         };
         s.modules = Modules(on_bar | other_bits);
         s.small = small | mine_small;
+        s.mini = mini;
         s.everyone = Modules(s.modules.0 | panel_only | mine_panel);
         s.computers[0].drives = crate::drives::latest();
-        // Notices of trouble, at most once an hour for each cause (alert.rs).
+        s.computers[0].more = crate::more::latest();
+        // Notices of trouble, and what the triangles stand for (alert.rs).
         let silent: Vec<bool> = (0..remote::MOST)
             .map(|k| answered[k] && others[k].is_none() && remote::parse(&wanted_list[k].address).is_some())
             .collect();
-        let causes = crate::alert::holding(&s.computers, &silent);
-        let told = watch.check(started.elapsed().as_secs(), &causes);
-        if crate::alert::on() {
-            crate::alert::tell(told.iter().map(|c| crate::alert::words(c, &s.computers)).collect());
+        let mut trouble: Vec<Vec<String>> = vec![Vec::new(); s.computers.len()];
+        {
+            let facts = crate::alert::facts(&s.computers, &silent);
+            let causes = crate::alert::causes(&facts);
+            let clock = started.elapsed().as_secs();
+            // What a computer that gives no readings had is neither there nor over.
+            let away: Vec<u64> = (0..remote::MOST)
+                .filter(|k| others[*k].is_none() && remote::parse(&wanted_list[*k].address).is_some())
+                .map(|k| crate::alert::owner(&wanted_list[k].address))
+                .collect();
+            let seen = crate::alert::take_seen();
+            if crate::alert::on() {
+                let say = |c: &crate::alert::Cause| crate::alert::say(c, facts.get(c.place()));
+                crate::alert::tell(watch.check(clock, &causes, &away).iter().map(|h| say(&h.cause)).collect());
+                for cause in &watch.standing(clock, &causes, seen) {
+                    trouble[cause.place()].push(say(cause));
+                }
+            } else {
+                watch.forget();
+            }
+            watch.keep(clock);
+        }
+        for (c, trouble) in s.computers.iter_mut().zip(trouble) {
+            c.trouble = trouble;
         }
         s.seq += 1;
         s.at = Some(next);
@@ -798,7 +827,7 @@ impl Widget {
         )
         .ok()?;
         let tips = make_tips(hwnd);
-        let want = Want { modules: Modules::ALL, warm: 0, graphs: true, tall: false, small: 0, short: 0, named: false };
+        let want = Want { modules: Modules::ALL, warm: 0, graphs: true, tall: false, small: 0, short: 0, mini: 0, named: false };
         Some(Widget { hwnd, tray, painter: None, placed: (0, 0, 0), layout: Layout::Hidden, want, readings: Readings::default(), tips })
     }
 
@@ -821,7 +850,8 @@ impl Widget {
             }
             self.arrange();
         }
-        if self.layout == Layout::Hidden || (self.layout == Layout::Compact && !fresh) {
+        let still = self.layout == Layout::Compact && self.want.mini & self.want.modules.0 == 0;
+        if self.layout == Layout::Hidden || (still && !fresh) {
             return true;
         }
         let Some(p) = self.painter.as_mut() else { return true };
@@ -843,11 +873,16 @@ impl Widget {
         let mut bar = RECT::default();
         let _ = GetClientRect(self.tray, &mut bar);
         for (i, note) in notes.iter().enumerate() {
+            let cell = shown.iter().find(|c| c.meter == i);
+            let mini = cell.and_then(|c| c.block);
+            // Mini bars have one note for the whole computer, over its whole block, given by its first bar.
+            let note = if mini.is_some() { &paint::mini_note(&self.readings, place::computer(i)) } else { note };
+            let first = mini.is_none() || shown.iter().find(|c| c.block == mini).is_some_and(|c| c.meter == i);
             let mut text: Vec<u16> = note.encode_utf16().chain([0]).collect();
-            let rect = shown.iter().find(|c| c.meter == i).map_or(RECT::default(), |c| RECT {
-                left: ((c.text - place::GAP / 2) as f32 * scale) as i32,
+            let rect = cell.filter(|_| first).map_or(RECT::default(), |c| RECT {
+                left: ((mini.unwrap_or(c.text) - if mini.is_some() { place::TILE_PAD / 2 } else { place::GAP / 2 }) as f32 * scale) as i32,
                 top: 0,
-                right: ((c.graph + c.graph_width + place::GAP / 2) as f32 * scale) as i32,
+                right: ((place::end_of(c) + if mini.is_some() { place::TILE_PAD / 2 } else { place::GAP / 2 }) as f32 * scale) as i32,
                 bottom: bar.bottom,
             });
             let mut tool = TTTOOLINFOW {
@@ -889,9 +924,10 @@ impl Widget {
             tall: place::tall(height),
             small: self.readings.small,
             short: 0,
+            mini: self.readings.mini,
             named: true,
         };
-        let (x, layout, want) = place_some_at(&free, height, want, self.readings.spot);
+        let (x, layout, want) = place_some_at(&free, height, want, self.readings.spot, (bar.right as f32 / scale / 2.0) as i32);
         // The painter draws only the meters that found room, as they fit.
         self.want = want;
         self.layout = layout;
@@ -960,6 +996,7 @@ fn main() {
         remote::start();
         crate::share::start();
         crate::drives::start();
+        crate::more::start();
         let shared = Arc::new(Mutex::new(Readings::default()));
         let for_sampler = shared.clone();
         std::thread::spawn(move || sampler(for_sampler));
@@ -997,8 +1034,14 @@ fn main() {
                 });
                 if let (Some(p), Some(near)) = (panel.as_mut(), near) {
                     // A click on a notice shows the panel; if it is open already, it stays open.
-                    if !(msg.wParam.0 == panel::NOTICE_CLICK && p.shown()) {
+                    // What stands in the rows in view is on show there, so the triangles stop for it, also when the
+                    // click closes a panel that was kept open.
+                    let was_open = p.shown();
+                    if !(msg.wParam.0 == panel::NOTICE_CLICK && was_open) {
                         p.toggle(&r, near, msg.wParam.0 == panel::ICON_CLICK);
+                    }
+                    if was_open || p.shown() {
+                        panel::looked();
                     }
                 }
                 continue;
@@ -1024,6 +1067,8 @@ fn main() {
                         // The icon stays by the clock whether or not the meters are on the taskbar.
                         t.set(true, &r);
                         t.update(&r);
+                    } else {
+                        t.pulse(&shared);
                     }
                 }
                 if let Some(p) = panel.as_mut().filter(|p| p.shown()) {
@@ -1054,9 +1099,54 @@ fn main() {
     }
 }
 
+/// A computer that gives no readings for this many seconds leaves the taskbar. A reading counts for
+/// five seconds (remote::STALE), so that is half a minute after its last one.
+const GONE_AFTER: u32 = 25;
+
+/// Where the other computers' meters go, a bit for each meter.
+#[derive(Default, PartialEq, Debug)]
+struct Theirs {
+    bar: u128,
+    small: u128,
+    mini: u128,
+    panel: u128,
+}
+
+impl Theirs {
+    /// One computer's meters, as chosen in Settings. While it is gone they are only in the panel.
+    fn add(&mut self, show: remote::Show, bits: u128, gone: bool) {
+        if gone || show == remote::Show::Panel {
+            self.panel |= bits;
+            return;
+        }
+        self.bar |= bits;
+        match show {
+            remote::Show::Small => self.small |= bits,
+            remote::Show::Mini => self.mini |= bits,
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A computer that is gone is off the taskbar, in whichever form it was shown, and still in the panel.
+    #[test]
+    fn a_gone_computer_leaves_the_taskbar_and_stays_in_the_panel() {
+        use remote::{bits, Show};
+        for show in [Show::Graphs, Show::Small, Show::Mini] {
+            let (mut here, mut gone) = (Theirs::default(), Theirs::default());
+            here.add(show, bits(0), false);
+            gone.add(show, bits(0), true);
+            for t in [&mut here, &mut gone] {
+                t.add(Show::Mini, bits(1), false);
+            }
+            assert_eq!((here.bar, here.panel), (bits(0) | bits(1), 0));
+            assert_eq!(gone, Theirs { bar: bits(1), small: 0, mini: bits(1), panel: bits(0) });
+        }
+    }
 
     #[test]
     fn startup_is_ticked_only_when_windows_would_start_this_copy() {

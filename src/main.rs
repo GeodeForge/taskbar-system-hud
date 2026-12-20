@@ -26,7 +26,6 @@ type Name = windows::core::PCWSTR;
 #[cfg(unix)]
 type Name = &'static str;
 
-#[cfg(windows)]
 mod alert;
 #[cfg(windows)]
 mod amd;
@@ -52,8 +51,13 @@ mod heat;
 #[cfg(windows)]
 mod helper;
 mod log;
+mod more;
+#[cfg(windows)]
+mod limits;
 #[cfg(windows)]
 mod look;
+#[cfg(windows)]
+mod mark;
 #[cfg(windows)]
 mod own;
 mod pack;
@@ -65,6 +69,7 @@ mod panel;
 mod place;
 #[cfg(windows)]
 mod remote;
+mod rate;
 mod report;
 mod serve;
 #[cfg(windows)]
@@ -78,6 +83,8 @@ mod setup;
 #[cfg(windows)]
 mod shelf;
 #[cfg(windows)]
+mod smooth;
+#[cfg(windows)]
 mod span;
 #[cfg(windows)]
 mod summary;
@@ -85,6 +92,8 @@ mod summary;
 mod speed;
 #[cfg(windows)]
 mod viewer;
+#[cfg(windows)]
+mod wake;
 #[cfg(unix)]
 mod json;
 #[cfg(unix)]

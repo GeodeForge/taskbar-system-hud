@@ -4,6 +4,7 @@
 //! is ours. Under the GeodeForge band the choices sit on cards in two columns: a tick box is drawn as a switch, round
 //! choices join into one bar, and each drop-down's closed box is painted to match the address boxes.
 
+use crate::smooth::rounded;
 use crate::choices::{daily_data, in_hours, in_minutes, Choices, Term, MOST};
 use crate::lang::{self, fill, tr};
 use crate::log;
@@ -103,6 +104,10 @@ const SPOT_CHOICE: usize = 40;
 /// The alerts' switch and what it covers.
 const ALERTS: usize = 47;
 const ALERTS_NOTE: usize = 48;
+/// Lets the computers that show these meters see the hardware address that wakes this one (more.rs).
+const WAKE: usize = 62;
+/// Opens the window with each computer's drive limits (limits.rs), in the Alerts card's title row.
+const LIMITS: usize = 63;
 const WORDS: usize = 50;
 const ALT_NOTE: usize = 60;
 /// The rows of the list of other computers: three at a time, scrolled through all sixteen. Each slot shows the row at
@@ -143,7 +148,7 @@ type Item = (usize, Kind, &'static str, Area);
 
 /// Each part, its English words, and its place and size at 100%, in the order Tab goes through them. The words are
 /// translated when the part is made. A box's place is that of its frame; the box itself sits inside it.
-const ITEMS: [Item; 43] = [
+const ITEMS: [Item; 45] = [
     (TOP, Kind::Switch, texts!("&Show the top speed on Net"), (36, 56, 408, 28)),
     (WORDS, Kind::Words, texts!("&Check it every"), (36, 88, 120, 28)),
     (EVERY, Kind::Number, "", (160, 88, 48, 28)),
@@ -151,7 +156,7 @@ const ITEMS: [Item; 43] = [
     (MINUTES, Kind::Other, texts!("&minutes"), (302, 88, 92, 28)),
     (DATA, Kind::Note, "", (36, 120, 408, 20)),
     // In the Logs card's title row, at the right, while the archive holds something.
-    (CLEAR, Kind::Link, texts!("Clear the archive"), (300, 162, 144, 28)),
+    (CLEAR, Kind::Link, texts!("Clear the archive"), (300, 168, 144, 28)),
     (LOG, Kind::Switch, texts!("&Keep a log of the readings"), (36, 200, 250, 28)),
     (FOLDER, Kind::Button, texts!("Open the log &folder"), (294, 200, 150, 28)),
     (WORDS + 1, Kind::Words, texts!("K&eep each day for"), (36, 232, 120, 28)),
@@ -163,6 +168,7 @@ const ITEMS: [Item; 43] = [
     (AFTER, Kind::Choice, "", (160, 264, 284, 28)),
     (NAMES, Kind::Switch, texts!("&Record the name of the network, such as your Wi-Fi"), (36, 296, 408, 28)),
     (ROOM, Kind::Note, "", (36, 328, 408, 38)),
+    (LIMITS, Kind::Link, crate::limits::TITLE, (270, 394, 174, 28)),
     (ALERTS, Kind::Switch, texts!("&Windows notices when something needs a look"), (36, 426, 408, 28)),
     (ALERTS_NOTE, Kind::Note, texts!("A computer stops, a drive fills, a part runs hot."), (36, 456, 408, 20)),
     // Where the meters go, then this computer first, in the same list as the others, with the same choice.
@@ -182,18 +188,19 @@ const ITEMS: [Item; 43] = [
     (OTHERS_NOTE, Kind::Note, texts!("Up to sixteen, each the address it shares its meters at. Without room at the chosen place, the meters move to where there is some. Click them or the icon to see all in a panel."), (496, 220, 408, 58)),
     (WORDS + 4, Kind::Words, texts!("A&t"), (496, 342, 80, 28)),
     (SHARE, Kind::Text, "", (580, 342, 324, 28)),
-    (SHARE_NOTE, Kind::Note, texts!("This computer's own address and a port, so that another computer can show these meters. Windows may ask you to allow it. Leave it empty to share nothing."), (496, 374, 408, 58)),
+    (SHARE_NOTE, Kind::Note, texts!("This computer's own address and a port, so that another computer can show these meters. Windows may ask you to allow it. Leave it empty to share nothing."), (496, 372, 408, 58)),
+    (WAKE, Kind::Switch, texts!("&Let them wake this computer from sleep"), (496, 430, 408, 28)),
     // Shown in the note's place, when the meters could not share at the address in the box.
     (WARNING, Kind::Warning, "", (520, 374, 384, 78)),
     // In a translation, the line that a machine made it, in the middle under the Share card.
     (MACHINE, Kind::Note, "", (480, 465, 440, 19)),
-    // At the left of the bottom row, how to see the keyboard shortcuts, then Contact us just after it. The width given
-    // is the most it may
-    // take; Contact us follows its words (ALT_AT).
+    // At the left of the bottom row, how to see the keyboard shortcuts. The width given is the most it may take;
+    // without the band, Contact us follows its words (ALT_AT).
     (ALT_NOTE, Kind::Note, texts!("Press Alt to see the keyboard shortcuts."), (20, 491, 482, 19)),
-    (CONTACT, Kind::Link, texts!("Contact us"), (518, FOOT, 200, 32)),
     (SAVE, Kind::Main, texts!("Save"), (734, FOOT, 88, 32)),
     (CANCEL, Kind::Button, texts!("Cancel"), (832, FOOT, 88, 32)),
+    // At the right end of the band (placed); here only on a screen too short for the band.
+    (CONTACT, Kind::Link, texts!("Contact us"), (518, FOOT, 200, 32)),
 ];
 
 /// The cards behind the parts: a Segoe Fluent Icons glyph, the title and the place at 100%.
@@ -207,7 +214,7 @@ const CARDS: [(&str, &str, Area); 5] = [
 /// The scroll bar beside the rows, at 100%: its left edge, width, top and height.
 const TRACK: Area = (908, 120, 6, SLOTS as i32 * ROW - 4);
 /// Where a card's title starts, and how much it leaves at the right.
-const TITLE_AT: i32 = 54;
+const TITLE_AT: i32 = 44;
 const WARN_GLYPH: &str = "\u{e7ba}";
 const CHEVRON: &str = "\u{e70d}";
 const OPEN_NEW: &str = "\u{e8a7}";
@@ -422,9 +429,10 @@ unsafe fn create(window: HWND) -> Option<()> {
     say(window, SHARE, &crate::share::saved());
     let own = Show::ALL.iter().position(|(s, _)| *s == crate::remote::own_show()).unwrap_or(0);
     SendMessageW(item(window, OWN_CHOICE), CB_SETCURSEL, Some(WPARAM(own)), None);
-    let spot = Spot::ALL.iter().position(|(s, _)| *s == crate::remote::spot()).unwrap_or(0);
+    let spot = Spot::ALL.iter().position(|(s, _)| *s == crate::remote::spot_shown()).unwrap_or(0);
     SendMessageW(item(window, SPOT_CHOICE), CB_SETCURSEL, Some(WPARAM(spot)), None);
     tick(window, ALERTS, crate::alert::on());
+    tick(window, WAKE, crate::more::wake_shared());
     say(window, MACHINE, lang::current().machine_note());
     look.title_bar(window);
     let state = State {
@@ -523,6 +531,7 @@ unsafe fn arrange(window: HWND) {
     SHARE_AT.store((word_x + word + 14).min(SHARE_AT_MOST), Ordering::Relaxed);
     let alt = (look.width(window, tr("Press Alt to see the keyboard shortcuts.")) as f32 / look.scale).ceil() as i32;
     ALT_AT.store((20 + alt + 16).min(area_of(CONTACT).0), Ordering::Relaxed);
+    CONTACT_WIDE.store((link_width(window, &look) as f32 / look.scale).ceil() as i32, Ordering::Relaxed);
     let mut moves = Vec::new();
     for (id, kind, _, _) in ITEMS {
         let (x, y, w, h) = inside(kind, frame(id));
@@ -650,7 +659,9 @@ unsafe fn warn(window: HWND) {
     let text = warning_for(&text_of(window, SHARE), crate::share::problem());
     say(window, WARNING, &text);
     let _ = ShowWindow(item(window, WARNING), if text.is_empty() { SW_HIDE } else { SW_SHOW });
-    let _ = ShowWindow(item(window, SHARE_NOTE), if text.is_empty() { SW_SHOW } else { SW_HIDE });
+    for id in [SHARE_NOTE, WAKE] {
+        let _ = ShowWindow(item(window, id), if text.is_empty() { SW_SHOW } else { SW_HIDE });
+    }
     if let Some(state) = state(window) {
         let look = state.look.borrow();
         let (x, y, w, h) = frame(WARNING);
@@ -666,15 +677,23 @@ fn area_of(id: usize) -> Area {
 /// Where Contact us starts at 100%: just after the line about the keyboard shortcuts, whose length is the language's.
 static ALT_AT: AtomicI32 = AtomicI32::new(518);
 
+/// How wide Contact us is at 100%, with its mark.
+static CONTACT_WIDE: AtomicI32 = AtomicI32::new(120);
+
 /// Where the share box starts at 100%: just after the word before it, which is longer in some languages.
 static SHARE_AT: AtomicI32 = AtomicI32::new(SHARE_AT_MOST);
 const SHARE_AT_MOST: i32 = 580;
 
 /// A part's place at 100%, in one column or two. In one column the line that a machine translated the words goes under
-/// the left-hand cards and Contact us under the right-hand ones, as before the two were moved to the middle.
+/// the left-hand cards. Contact us is at the right end of the band, level with the middle of its words; without the
+/// band it is in the bottom row.
 fn placed(id: usize, one: bool) -> Area {
     match id {
         MACHINE if one => (20, 486, 440, 20),
+        CONTACT if band() > 0 => {
+            let wide = CONTACT_WIDE.load(Ordering::Relaxed);
+            (if one { ONE_WIDE } else { WIDE } - 20 - wide, crate::band::LEVEL - crate::band::LINK / 2 - BAND, wide, crate::band::LINK)
+        }
         CONTACT if one => (36, FOOT + UNDER.1 - FOOT_UP, 200, 32),
         CONTACT => (ALT_AT.load(Ordering::Relaxed), FOOT, 200, 32),
         ALT_NOTE => (20, 491, ALT_AT.load(Ordering::Relaxed) - 16 - 20, 19),
@@ -764,15 +783,26 @@ unsafe fn save(window: HWND) {
             return;
         }
     }
+    // A row whose address was changed is taken for the same computer at another address, unless its old one is still
+    // in the list.
+    let listed = crate::remote::saved();
+    let moved: Vec<(String, String)> = listed
+        .iter()
+        .zip(&list)
+        .filter(|(old, new)| !old.address.trim().is_empty() && !new.address.trim().is_empty() && !list.iter().any(|w| w.address.trim() == old.address.trim()))
+        .map(|(old, new)| (old.address.clone(), new.address.clone()))
+        .filter(|(_, to)| !listed.iter().any(|w| w.address.trim() == to.trim()))
+        .collect();
     let own = Show::ALL[(SendMessageW(item(window, OWN_CHOICE), CB_GETCURSEL, None, None).0.max(0) as usize).min(Show::ALL.len() - 1)].0;
     let spot = Spot::ALL[(SendMessageW(item(window, SPOT_CHOICE), CB_GETCURSEL, None, None).0.max(0) as usize).min(Spot::ALL.len() - 1)].0;
-    let saved_own = crate::remote::save_own_show(own) && crate::remote::save_spot(spot) && crate::alert::save_on(ticked(window, ALERTS));
+    let saved_own = crate::remote::save_own_show(own) && crate::remote::save_spot(spot) && crate::alert::save_on(ticked(window, ALERTS)) && crate::more::share_wake(ticked(window, WAKE));
     if !choices.save() || !crate::remote::save(&list) || !crate::share::save(&shared) || !saved_own {
         // Some of them may have been saved, so the meters are told either way.
         ask(window, tr("Windows did not save every setting. Please try again."), MB_ICONWARNING);
         crate::tell_meters();
         return;
     }
+    crate::drives::move_limits(&moved);
     crate::tell_meters();
     // The window stays open, with Save greyed until something changes again.
     *state.before.borrow_mut() = Choices::read();
@@ -791,7 +821,7 @@ unsafe fn snapshot(window: HWND) -> String {
     for s in 0..SLOTS {
         rows[top + s] = (text_of(window, ADDRESS + s), chosen(window, s));
     }
-    let ticks: String = [TOP, HOURS, MINUTES, LOG, TERM, TERM + 1, TERM + 2, NAMES, ALERTS]
+    let ticks: String = [TOP, HOURS, MINUTES, LOG, TERM, TERM + 1, TERM + 2, NAMES, ALERTS, WAKE]
         .iter()
         .map(|id| if ticked(window, *id) { '1' } else { '0' })
         .collect();
@@ -845,11 +875,15 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     }
                     (FOLDER, BN_CLICKED) => open_folder(window),
                     (CONTACT, BN_CLICKED) => {
-                        ShellExecuteW(Some(window), w!("open"), &HSTRING::from(FORUM), None, None, SW_SHOWNORMAL);
+                        contact(window);
                     }
                     (SHARE, EN_CHANGE) => warn(window),
                     (EVERY | KEEP, EN_CHANGE) | (HOURS..=MINUTES | TERM..=34, BN_CLICKED) | (AFTER, CBN_SELCHANGE) => explain(window),
                     (CLEAR, BN_CLICKED) => clear(window),
+                    (LIMITS, BN_CLICKED) => {
+                        crate::limits::show(window);
+                        let _ = SetFocus(Some(item(window, LIMITS)));
+                    }
                     (_, EN_CHANGE) if address => explain(window),
                     (_, EN_SETFOCUS | EN_KILLFOCUS) => {
                         redraw_frame(window, id);
@@ -864,7 +898,7 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     }
                     _ => {}
                 }
-                if matches!(what, EN_CHANGE | BN_CLICKED | CBN_SELCHANGE) && !matches!(id, SAVE | CANCEL | FOLDER | CONTACT | CLEAR) {
+                if matches!(what, EN_CHANGE | BN_CLICKED | CBN_SELCHANGE) && !matches!(id, SAVE | CANCEL | FOLDER | CONTACT | CLEAR | LIMITS) {
                     can_save(window);
                 }
                 return LRESULT(0);
@@ -913,7 +947,7 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 }
             }
             WM_SETCURSOR => {
-                if [CONTACT, CLEAR].map(|id| item(window, id)).contains(&HWND(wp.0 as *mut _)) {
+                if [CONTACT, CLEAR, LIMITS].map(|id| item(window, id)).contains(&HWND(wp.0 as *mut _)) {
                     if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
                         SetCursor(Some(hand));
                         return LRESULT(1);
@@ -1013,28 +1047,13 @@ unsafe fn words(dc: HDC, font: HFONT, color: Rgb, text: &str, area: RECT, flags:
     area
 }
 
-/// A rounded box in a fill and an edge of a given width.
-unsafe fn rounded(dc: HDC, r: RECT, fill: Rgb, edge: Option<(Rgb, i32)>, corner: i32) {
-    let brush = CreateSolidBrush(gdi(fill));
-    let pen = match edge {
-        Some((color, width)) => CreatePen(PS_SOLID | PS_INSIDEFRAME, width, gdi(color)),
-        None => CreatePen(PS_NULL, 0, COLORREF(0)),
-    };
-    let (old_brush, old_pen) = (SelectObject(dc, brush.into()), SelectObject(dc, pen.into()));
-    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, corner, corner);
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    let _ = DeleteObject(brush.into());
-    let _ = DeleteObject(pen.into());
-}
-
 /// The page, the band, the cards with their headings, the frames of the boxes and the warning's mark.
 unsafe fn paint_back(window: HWND, dc: HDC, look: &Look) {
     let mut all = RECT::default();
     let _ = GetClientRect(window, &mut all);
     FillRect(dc, &all, look.page);
     if band() > 0 {
-        crate::band::paint(dc, &all, look);
+        crate::band::paint(dc, &all, look, look.px(20 + 12 + CONTACT_WIDE.load(Ordering::Relaxed)));
     }
     let p = &look.palette;
     let px = |x: i32, y: i32, w: i32, h: i32| RECT {
@@ -1046,9 +1065,8 @@ unsafe fn paint_back(window: HWND, dc: HDC, look: &Look) {
     for (glyph, title, area) in CARDS {
         let (x, y, w, h) = moved(area, one_column());
         rounded(dc, px(x, y, w, h), p.paper, Some((if p.dark { p.grid } else { mix(p.grid, p.edge, 0.3) }, 1)), look.px(12));
-        let chip = px(x + 16, y + 12, 28, 28);
-        rounded(dc, chip, mix(p.paper, p.accent, if p.dark { 0.22 } else { 0.14 }), None, look.px(8));
-        words(dc, look.icons, p.accent, glyph, chip, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+        // The icon stands on the card itself, in line with the card's left edge: a tint behind it dulls it.
+        words(dc, look.icons, p.accent, glyph, px(x + 16, y + 12, 28, 28), DT_SINGLELINE | DT_VCENTER | DT_LEFT);
         let heading = px(x + TITLE_AT, y + 12, w - TITLE_AT - 16, 28);
         words(dc, look.bold, p.ink, tr(title), heading, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
     }
@@ -1173,9 +1191,19 @@ unsafe fn draw_list_item(draw: &DRAWITEMSTRUCT, look: &Look) {
 }
 
 /// "Contact us", drawn as a link in the accent, underlined under the pointer, with a mark that says it opens a page.
+/// Opens the forum, from Contact us here and in the log window.
+pub unsafe fn contact(window: HWND) {
+    ShellExecuteW(Some(window), w!("open"), &HSTRING::from(FORUM), None, None, SW_SHOWNORMAL);
+}
+
+/// How wide Contact us is with the mark after it (draw_link), at the window's scale.
+pub unsafe fn link_width(window: HWND, look: &Look) -> i32 {
+    look.width(window, tr("Contact us")) + look.px(6 + 14)
+}
+
 /// A button drawn as a link: on the page with the mark of a page that opens elsewhere (`away`), or on a card without
 /// it.
-unsafe fn draw_link(draw: &NMCUSTOMDRAW, look: &Look, away: bool) -> LRESULT {
+pub unsafe fn draw_link(draw: &NMCUSTOMDRAW, look: &Look, away: bool) -> LRESULT {
     if draw.dwDrawStage != CDDS_PREPAINT {
         return LRESULT(CDRF_DODEFAULT as isize);
     }
@@ -1258,8 +1286,12 @@ mod tests {
             all.push((format!("{id}"), false, text, room, h, wrap));
         }
         for (_, title, (x, _, w, _)) in CARDS {
-            // The Logs card's title ends before the link that clears the archive.
-            let room = if title == "Logs" { area_of(CLEAR).0 - x - TITLE_AT - 8 } else { w - TITLE_AT - 16 };
+            // The Logs and Alerts cards' titles end before the link in their row.
+            let room = match title {
+                "Logs" => area_of(CLEAR).0 - x - TITLE_AT - 8,
+                "Alerts" => area_of(LIMITS).0 - x - TITLE_AT - 8,
+                _ => w - TITLE_AT - 16,
+            };
             all.push((title.into(), true, language.tr(title).to_string(), room, 28, false));
         }
         for words in options(CHOICE).into_iter().chain(options(SPOT_CHOICE)) {
@@ -1318,15 +1350,15 @@ mod tests {
         let within = |a: Area, b: Area| a.0 >= b.0 && a.1 >= b.1 && a.0 + a.2 <= b.0 + b.2 && a.1 + a.3 <= b.1 + b.3;
         for (i, a) in ITEMS.iter().enumerate() {
             assert!(within(a.3, (0, 0, WIDE, HIGH)), "{} outside the window", a.0);
-            for b in ITEMS[i + 1..].iter().filter(|b| (a.0, b.0) != (SHARE_NOTE, WARNING)) {
+            for b in ITEMS[i + 1..].iter().filter(|b| !(b.0 == WARNING && matches!(a.0, SHARE_NOTE | WAKE))) {
                 assert!(!overlap(a.3, b.3), "{} and {} overlap", a.0, b.0);
             }
             let cards: Vec<_> = CARDS.iter().filter(|c| overlap(a.3, c.2)).collect();
             match cards.as_slice() {
                 [] => {}
-                // The link that clears the archive sits in the Logs card's title row, at the right.
-                [(_, title, (x, y, w, _))] if a.0 == CLEAR => {
-                    assert!(*title == "Logs" && within(a.3, (x + 16, y + 4, w - 32, 36)), "{} is not in {title}'s title row", a.0);
+                // These links sit in their card's title row, at the right.
+                [(_, title, (x, y, w, _))] if matches!(a.0, CLEAR | LIMITS) => {
+                    assert!(*title == if a.0 == CLEAR { "Logs" } else { "Alerts" } && within(a.3, (x + 16, y + 4, w - 32, 36)), "{} is not in {title}'s title row", a.0);
                 }
                 [(_, title, (x, y, w, h))] => {
                     assert!(within(a.3, (x + 16, y + 44, w - 32, h - 50)), "{} is not inside {title}'s room", a.0);
@@ -1397,8 +1429,10 @@ mod tests {
         // The Alt note is hidden in one column (arrange).
         let parts: Vec<(usize, Area)> = ITEMS.iter().filter(|i| i.0 != ALT_NOTE).map(|i| (i.0, placed(i.0, true))).collect();
         for (i, a) in parts.iter().enumerate() {
-            assert!(within(a.1), "{} outside", a.0);
-            for b in parts[i + 1..].iter().filter(|b| (a.0, b.0) != (SHARE_NOTE, WARNING)) {
+            // Contact us is on the band, which is above all of these.
+            let on_band = a.0 == CONTACT && a.1 .0 >= 0 && a.1 .0 + a.1 .2 <= ONE_WIDE && a.1 .1 >= -BAND && a.1 .1 + a.1 .3 <= 0;
+            assert!(within(a.1) || on_band, "{} outside", a.0);
+            for b in parts[i + 1..].iter().filter(|b| !(b.0 == WARNING && matches!(a.0, SHARE_NOTE | WAKE))) {
                 assert!(!overlap(a.1, b.1), "{} and {} overlap", a.0, b.0);
             }
         }
@@ -1458,10 +1492,15 @@ mod tests {
                 let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 let instance = register(CLASS, Some(on_message), IDC_ARROW).unwrap();
-                let window = CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, CLASS, &HSTRING::from(tr(TITLE)), STYLE, 0, 0, 0, 0, None, None, Some(instance), None).unwrap();
-                let _ = ShowWindow(window, SW_SHOW);
-                let _ = SetForegroundWindow(window);
-                let _ = SetFocus(Some(item(window, ADDRESS)));
+                // SETTINGS_LIMITS takes the window of the drive limits instead, with that many computers.
+                let limits = std::env::var("SETTINGS_LIMITS").ok().and_then(|n| n.parse::<usize>().ok());
+                let rows: Vec<_> = (0..limits.unwrap_or(0))
+                    .map(|k| (if k == 0 { String::new() } else { format!("192.0.2.{k}:8770") }, crate::drives::Limits { both: k % 3 == 1, ..Default::default() }))
+                    .collect();
+                // SETTINGS_LOGS takes the log window, with this computer's own log.
+                let window = if std::env::var("SETTINGS_LOGS").is_ok() { crate::viewer::open().unwrap() } else if limits.is_some() { crate::limits::open(HWND::default(), &rows).unwrap() } else { CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, CLASS, &HSTRING::from(tr(TITLE)), STYLE, 0, 0, 0, 0, None, None, Some(instance), None).unwrap() };
+                // Not brought forward, so that it takes no key meant for another window.
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
                 let started = std::time::Instant::now();
                 let mut msg = MSG::default();
                 while started.elapsed().as_millis() < 1500 {

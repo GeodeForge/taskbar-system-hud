@@ -49,17 +49,24 @@ pub enum Show {
     Small,
     /// Only in the panel.
     Panel,
+    /// On the taskbar as four small bars over the start of its name, and in the panel.
+    Mini,
 }
 
 impl Show {
-    pub const ALL: [(Show, &'static str); 3] =
-        [(Show::Graphs, texts!("taskbar graphs")), (Show::Small, texts!("small taskbar")), (Show::Panel, texts!("panel only"))];
+    pub const ALL: [(Show, &'static str); 4] = [
+        (Show::Graphs, texts!("taskbar graphs")),
+        (Show::Small, texts!("small taskbar")),
+        (Show::Mini, texts!("mini bars")),
+        (Show::Panel, texts!("panel only")),
+    ];
 
     pub fn word(self) -> &'static str {
         match self {
             Show::Graphs => "graphs",
             Show::Small => "small",
             Show::Panel => "panel",
+            Show::Mini => "mini",
         }
     }
 
@@ -67,6 +74,7 @@ impl Show {
         match word.trim() {
             "small" => Show::Small,
             "panel" => Show::Panel,
+            "mini" => Show::Mini,
             _ => Show::Graphs,
         }
     }
@@ -103,9 +111,28 @@ pub fn save_own_show(show: Show) -> bool {
     save_text(OWN_SHOW, show.word())
 }
 
-/// Where on the taskbar the meters go; at the left, as before the choice, until it is set.
+/// Where on the taskbar the meters go, as chosen in Settings.
 pub fn spot() -> crate::place::Spot {
     crate::place::Spot::from_word(&read_text(SPOT))
+}
+
+/// The place Settings names: the chosen one or, until one is chosen, where the meters are then. With the taskbar's
+/// icons on the left that is the right, so that saving another setting does not move them.
+pub fn spot_shown() -> crate::place::Spot {
+    use crate::place::Spot;
+    match spot() {
+        Spot::Unchosen if icons_on_the_left() => Spot::Right,
+        Spot::Unchosen => Spot::Left,
+        chosen => chosen,
+    }
+}
+
+fn icons_on_the_left() -> bool {
+    let (mut value, mut size) = (1u32, size_of::<u32>() as u32);
+    let key = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+    let name = windows::core::w!("TaskbarAl");
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, None, Some(&mut value as *mut u32 as *mut _), Some(&mut size)) };
+    read.is_ok() && value == 0
 }
 
 pub fn save_spot(spot: crate::place::Spot) -> bool {
@@ -141,10 +168,14 @@ pub struct Reading {
     pub gpu_built_in: bool,
     pub down: Option<f64>,
     pub up: Option<f64>,
+    /// Its connection's top download speed, while it checks that, from 0.4.0 on.
+    pub top: Option<f64>,
     /// How many processes it runs, from 0.3.0 on; none from an older computer.
     pub processes: Option<f64>,
     /// Its drives' space and its disks' health, from 0.3.0 on; empty from an older computer.
     pub drives: crate::drives::Drives,
+    /// Uptime, disk activity, updates and containers, from 0.4.0 on.
+    pub more: crate::more::More,
 }
 
 /// Each place's last reading, when it came and the address it came from.
@@ -160,8 +191,8 @@ pub fn latest(k: usize, address: &str) -> Option<Reading> {
 }
 
 /// A longer piece of text, such as the list of addresses, or None if it has never been saved.
-fn read_long_text(name: Name) -> Option<String> {
-    let mut text = vec![0u16; 2048];
+pub fn read_long_text(name: Name) -> Option<String> {
+    let mut text = vec![0u16; 8192];
     let mut size = (text.len() * 2) as u32;
     let read = unsafe {
         RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, name, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as *mut _), Some(&mut size))
@@ -317,7 +348,9 @@ pub fn read(body: &[u8]) -> Option<Reading> {
         down: number("down", 1e12),
         up: number("up", 1e12),
         processes: number("processes", 1e7),
+        top: number("netTop", 1e12),
         drives: drives_of(&object),
+        more: more_of(&object, &number),
     })
 }
 
@@ -339,16 +372,46 @@ fn drives_of(object: &JsonObject) -> crate::drives::Drives {
             }
         }
     }
-    if let Some(disks) = list("disks") {
-        for i in 0..disks.Size().unwrap_or(0).min(MOST as u32) {
-            let Ok(o) = disks.GetObjectAt(i) else { continue };
+    let states = |name: &str| {
+        let mut each = Vec::new();
+        let Some(all) = list(name) else { return each };
+        for i in 0..all.Size().unwrap_or(0).min(MOST as u32) {
+            let Ok(o) = all.GetObjectAt(i) else { continue };
             let health = o.GetNamedString(&HSTRING::from("health")).ok().and_then(|h| Health::from_word(&h.to_string()));
             if let (Some(name), Some(health)) = (field(&o, "name"), health) {
-                found.disks.push(Disk { name, health });
+                each.push(Disk { name, health });
+            }
+        }
+        each
+    };
+    found.disks = states("disks");
+    found.arrays = states("arrays");
+    found
+}
+
+/// The rest of what another computer shares from 0.4.0 on, as far as it makes sense.
+fn more_of(object: &JsonObject, number: &dyn Fn(&str, f64) -> Option<f64>) -> crate::more::More {
+    use crate::more::{read_mac, Container, More, Standing, MOST};
+    let mut containers = Vec::new();
+    if let Ok(all) = object.GetNamedArray(&HSTRING::from("containers")) {
+        for i in 0..all.Size().unwrap_or(0).min(MOST as u32) {
+            let Ok(o) = all.GetObjectAt(i) else { continue };
+            let text = |name: &str| o.GetNamedString(&HSTRING::from(name)).ok().map(|t| t.to_string());
+            let name = text("name").map(|n| crate::drives::tidy(&n)).filter(|n| !n.is_empty());
+            if let (Some(name), Some(standing)) = (name, text("state").and_then(|s| Standing::from_word(&s))) {
+                containers.push(Container { name, standing });
             }
         }
     }
-    found
+    More {
+        uptime: number("uptime", 1e10).map(|v| v as u64),
+        disk: number("diskRead", 1e12).zip(number("diskWrite", 1e12)),
+        updates: number("updates", 1e5).map(|v| v as u32),
+        restart: object.GetNamedBoolean(&HSTRING::from("restart")).unwrap_or(false),
+        containers,
+        mac: object.GetNamedString(&HSTRING::from("mac")).ok().and_then(|m| read_mac(&m.to_string())),
+        blind: Vec::new(),
+    }
 }
 
 /// Reads each other computer once a second while its address is saved, each on a thread of its own, so a computer
@@ -358,19 +421,31 @@ pub fn start() {
         std::thread::spawn(move || {
             let mut checked = Instant::now() - Duration::from_secs(60);
             let mut address = None;
+            let mut written = String::new();
+            let mut learned = None;
             loop {
                 if checked.elapsed() >= Duration::from_secs(2) {
-                    let now = parse(&saved()[k].address);
+                    let text = saved()[k].address.clone();
+                    let now = parse(&text);
                     if now != address {
                         LATEST.lock().unwrap()[k] = None;
                         address = now;
+                        learned = None;
                     }
+                    written = text;
                     checked = Instant::now();
                 }
                 let began = Instant::now();
                 if let Some((host, port)) = &address {
                     if let Some(reading) = fetch(host, *port).as_deref().and_then(read) {
+                        let mac = reading.more.mac;
                         LATEST.lock().unwrap()[k] = Some((reading, Instant::now(), (host.clone(), *port)));
+                        // Once a minute is enough to keep the address that wakes it.
+                        if learned.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(60)) {
+                            learned = Some(Instant::now());
+                            // Under the address it was read from, also when the list has just changed.
+                            crate::wake::learn(&written, mac);
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_secs(1).saturating_sub(began.elapsed()));
@@ -406,7 +481,7 @@ mod tests {
     /// The list keeps each computer's place and choice, reads what 0.2.0 saved, and is written back the same.
     #[test]
     fn the_list_of_computers_keeps_places_and_choices() {
-        let list = decode("100.64.0.5:8770|graphs\n|small\nnas.local:8770|panel\ngeodego:8770|small");
+        let list = decode("100.64.0.5:8770|graphs\n|small\nnas.local:8770|panel\nlaptop:8770|small");
         assert_eq!(list[0], Wanted { address: "100.64.0.5:8770".into(), show: Show::Graphs });
         assert_eq!(list[1], Wanted { address: "".into(), show: Show::Small });
         assert_eq!((list[2].show, list[3].show), (Show::Panel, Show::Small));
@@ -418,6 +493,7 @@ mod tests {
         // A fifth line is not kept, and a word it does not know means graphs.
         assert_eq!(decode("a:1\nb:1\nc:1\nd:1\ne:1").len(), MOST);
         assert_eq!(decode("a:1|bigger")[0].show, Show::Graphs);
+        assert!(Show::ALL.iter().all(|(s, _)| Show::from_word(s.word()) == *s));
         assert_eq!((bits(0), gpu_bit(0), bits(3)), (0b1011 << 4, 1 << 6, 0b1011 << 16));
     }
 
@@ -427,6 +503,25 @@ mod tests {
         let (host, port) = parse(&std::env::var("REMOTE_ADDRESS").unwrap()).unwrap();
         let body = fetch(&host, port).expect("an answer");
         println!("{:?}", read(&body).expect("figures"));
+    }
+
+    /// What 0.4.0 adds reads back as it was shared, an older computer sends none of it, and nonsense is dropped.
+    #[test]
+    fn the_rest_of_the_figures_read_back() {
+        use crate::more::{json, Container, More, Standing};
+        let more = More {
+            uptime: Some(1_234_567),
+            disk: Some((1e6, 2e5)),
+            updates: Some(12),
+            restart: true,
+            containers: vec![Container { name: "web".into(), standing: Standing::Failed }],
+            mac: Some([0, 0x1b, 0x21, 1, 2, 3]), blind: vec![]
+        };
+        let body = format!(r#"{{"host":"nas",{}}}"#, json(&more));
+        assert_eq!(read(body.as_bytes()).unwrap().more, more);
+        assert_eq!(read(br#"{"host":"old","cpu":3}"#).unwrap().more, More::default());
+        let odd = read(br#"{"uptime":-1,"diskRead":5,"updates":"many","restart":"yes","containers":[{"name":"","state":"failed"},{"name":"x","state":"fine"},7],"mac":"ff:ff:ff:ff:ff:ff"}"#).unwrap();
+        assert_eq!(odd.more, More::default());
     }
 
     #[test]

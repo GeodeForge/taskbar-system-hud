@@ -110,6 +110,8 @@ pub struct Now {
     pub gpu: Option<super::gpu::GpuNow>,
     /// How many processes are running: the numbered folders in /proc.
     pub processes: Option<u32>,
+    /// The connection's top download speed, while its check is on.
+    pub top: Option<f64>,
 }
 
 /// The processes in a /proc folder: the folders named only with digits.
