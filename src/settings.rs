@@ -1019,6 +1019,10 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     }
                 }
             }
+            WM_ENDSESSION if wp.0 != 0 => {
+                let _ = DestroyWindow(window);
+                return LRESULT(0);
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 return LRESULT(0);

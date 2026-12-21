@@ -7,6 +7,7 @@ use windows::core::{w, Interface, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -177,6 +178,18 @@ fn running() -> Option<Running> {
         QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut length).ok()?;
         running.path = String::from_utf16_lossy(&name[..length as usize]).into();
         Some(running)
+    }
+}
+
+/// Whether the meters on the taskbar were opened within the last minute.
+pub fn just_opened() -> bool {
+    let Some(meters) = running() else { return false };
+    let (mut began, mut unused) = (FILETIME::default(), [FILETIME::default(); 3]);
+    let [ended, kernel, user] = &mut unused;
+    let count = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    unsafe {
+        GetProcessTimes(meters.process, &mut began, ended, kernel, user).is_ok()
+            && count(GetSystemTimeAsFileTime()).saturating_sub(count(began)) < 60 * 10_000_000
     }
 }
 

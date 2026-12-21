@@ -178,10 +178,16 @@ fn will_start(saved: Option<&str>, ours: Option<&str>, switched_off: bool) -> bo
 }
 
 fn starts_with_windows() -> bool {
+    if store::packaged() {
+        return store::starts_with_windows();
+    }
     will_start(saved_startup_command().as_deref(), startup_command().as_deref(), switched_off_in_windows())
 }
 
 fn set_starts_with_windows(on: bool) -> bool {
+    if store::packaged() {
+        return store::set_starts_with_windows(on);
+    }
     unsafe {
         if !on {
             return RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME).is_ok();
@@ -600,7 +606,9 @@ unsafe fn show_menu() {
                 let check = if *choice == unit { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(heat, MF_STRING | check, MENU_HEAT + i, &HSTRING::from(lang::tr(name)));
             }
-            if helper_added || helper::offered() {
+            // The Store does not take a program that asks for administrator rights. Its copy still shows the reading
+            // of a service that the download has added.
+            if !store::packaged() && (helper_added || helper::offered()) {
                 let check = if helper_added { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(heat, MF_SEPARATOR, 0, None);
                 let _ = AppendMenuW(heat, MF_STRING | check, MENU_CPU_HEAT, &HSTRING::from(lang::tr("Intel CPU temperature (Windows asks for approval)")));
@@ -635,7 +643,7 @@ unsafe fn show_menu() {
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &HSTRING::from(lang::tr("Settings")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING | check, MENU_STARTUP, &HSTRING::from(lang::tr("Start with Windows")));
-        if !setup::is_installed() {
+        if !store::packaged() && !setup::is_installed() {
             let _ = AppendMenuW(menu, MF_STRING, MENU_INSTALL, &HSTRING::from(lang::tr("Install and start with Windows")));
         }
         let _ = AppendMenuW(menu, MF_STRING, MENU_CLOSE, &HSTRING::from(lang::tr("Close the meters")));
@@ -786,6 +794,15 @@ extern "system" fn on_tray(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     let again = EXPLORER_MESSAGE.load(Ordering::SeqCst);
     if again != 0 && msg == again {
         EXPLORER_AGAIN.store(true, Ordering::SeqCst);
+        return LRESULT(0);
+    }
+    // Windows is shutting down or signing out, or is about to update this program. Only a window of its own hears it,
+    // not the meters, which belong to the taskbar. Without an answer an update waits half a minute and then ends it.
+    if msg == WM_ENDSESSION && wp.0 != 0 {
+        unsafe {
+            let _ = EndMenu();
+            PostQuitMessage(0);
+        }
         return LRESULT(0);
     }
     panel::on_tray_message(hwnd, msg, wp, lp)
@@ -961,13 +978,16 @@ fn main() {
         Some(connector::ASK) => return connector::serve(),
         _ => {}
     }
-    if helper::run_if_asked() || matches!(setup::begin(), setup::Next::Finished) {
+    if !store::packaged() && (helper::run_if_asked() || matches!(setup::begin(), setup::Next::Finished)) {
         return;
     }
     unsafe {
         let _only = CreateMutexW(None, false, ONLY_ONE);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            open_running_menu();
+            // The download and the copy from the Store may both start at sign-in. Nobody asked for the menu then.
+            if !store::started_at_sign_in() && !setup::just_opened() {
+                open_running_menu();
+            }
             return;
         }
         let Ok(instance) = GetModuleHandleW(None) else { return };
@@ -991,6 +1011,9 @@ fn main() {
             }
         }
 
+        if store::packaged() {
+            store::come_back_after_an_update();
+        }
         choices::reload();
         log::start();
         remote::start();
@@ -1131,6 +1154,16 @@ impl Theirs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows closes a program this way to update it, to sign out and to shut down. A question alone closes nothing.
+    #[test]
+    fn the_meters_close_when_windows_ends_them() {
+        let quits = || unsafe { PeekMessageW(&mut MSG::default(), None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool();
+        on_tray(HWND::default(), WM_ENDSESSION, WPARAM(0), LPARAM(0));
+        assert!(!quits());
+        on_tray(HWND::default(), WM_ENDSESSION, WPARAM(1), LPARAM(1));
+        assert!(quits());
+    }
 
     /// A computer that is gone is off the taskbar, in whichever form it was shown, and still in the panel.
     #[test]

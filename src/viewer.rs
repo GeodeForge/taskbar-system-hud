@@ -860,6 +860,9 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     let _ = DestroyWindow(window);
                 }
             }
+            WM_ENDSESSION if wp.0 != 0 => {
+                let _ = DestroyWindow(window);
+            }
             WM_DESTROY => PostQuitMessage(0),
             WM_NCDESTROY => {
                 drop(Box::from_raw(SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut State));

@@ -104,7 +104,12 @@ pub fn folder() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub fn folder() -> Option<PathBuf> {
-    Some(crate::setup::known_folder(&FOLDERID_LocalAppData)?.join("Taskbar System HUD").join("Logs"))
+    let local = if crate::store::packaged() {
+        crate::store::local_folder()
+    } else {
+        crate::setup::known_folder(&FOLDERID_LocalAppData)
+    };
+    Some(local?.join("Taskbar System HUD").join("Logs"))
 }
 
 fn keep_log(folder: &Path, told: &Receiver<Message>) {

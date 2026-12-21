@@ -87,6 +87,8 @@ mod smooth;
 #[cfg(windows)]
 mod span;
 #[cfg(windows)]
+mod store;
+#[cfg(windows)]
 mod summary;
 #[cfg(windows)]
 mod speed;
