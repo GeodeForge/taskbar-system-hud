@@ -17,6 +17,64 @@ const BOX_FULL: &str = "\u{e73b}";
 const TICK: &str = "\u{e73e}";
 const RING: &str = "\u{ecca}";
 const RING_FULL: &str = "\u{eccb}";
+/// How long a switch takes to slide from one end to the other, and how often it is drawn meanwhile.
+const GLIDE_MS: f64 = 160.0;
+const GLIDE_TICK: u32 = 15;
+/// The slide's timer, apart from any the button's own drawing may use.
+const GLIDE_TIMER: usize = 0x4855;
+
+/// Each switch, by its window: its state as last drawn, when that last changed, and how much of the way the knob had
+/// already gone toward that state then (more than none when it turned back in the middle of a slide).
+struct Switch {
+    key: isize,
+    on: bool,
+    since: Option<std::time::Instant>,
+    from: f64,
+}
+
+static SWITCHES: std::sync::Mutex<Vec<Switch>> = std::sync::Mutex::new(Vec::new());
+
+/// How far a switch's knob is from its off end, 0 to 1. A switch whose state changed since it was last drawn slides,
+/// easing in and out, from wherever its knob is, and asks to be drawn again until it is there.
+unsafe fn knob_at(button: HWND, on: bool) -> f64 {
+    let mut switches = SWITCHES.lock().unwrap();
+    switches.retain(|s| IsWindow(Some(HWND(s.key as *mut _))).as_bool());
+    let key = button.0 as isize;
+    let ms = |since: Option<std::time::Instant>| since.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+    let part = match switches.iter_mut().find(|s| s.key == key) {
+        Some(s) if s.on != on => {
+            // Turned back: the new slide starts where the knob is, not at the far end (review 110 F5).
+            let gone = travelled(s.from, ms(s.since));
+            *s = Switch { key, on, since: Some(std::time::Instant::now()), from: 1.0 - gone };
+            s.from
+        }
+        Some(s) => travelled(s.from, ms(s.since)),
+        None => {
+            switches.push(Switch { key, on, since: None, from: 1.0 });
+            1.0
+        }
+    };
+    if part < 1.0 {
+        SetTimer(Some(button), GLIDE_TIMER, GLIDE_TICK, Some(glide_tick));
+    }
+    if on { part } else { 1.0 - part }
+}
+
+/// How much of the way toward its state a knob has gone, having started `from` of the way, after so many ms.
+fn travelled(from: f64, ms: Option<f64>) -> f64 {
+    from + (1.0 - from) * glide(ms)
+}
+
+/// The share of the way a slide has gone after so many milliseconds, eased; none started is all the way.
+fn glide(ms: Option<f64>) -> f64 {
+    let t = ms.map_or(1.0, |ms| (ms / GLIDE_MS).clamp(0.0, 1.0));
+    t * t * (3.0 - 2.0 * t)
+}
+
+unsafe extern "system" fn glide_tick(button: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(Some(button), id);
+    let _ = InvalidateRect(Some(button), None, false);
+}
 
 pub type Rgb = (u8, u8, u8);
 
@@ -291,12 +349,17 @@ impl Look {
             FillRect(dc, &area, ground);
             let (w, h) = (self.px(40), self.px(20));
             let top = (area.top + area.bottom - h) / 2;
-            let track = if on { p.accent } else { mix(p.paper, p.soft, if hot { 0.18 } else { 0.0 }) };
-            let edge = if on { p.accent } else if hot { p.ink } else { p.soft };
+            // The knob slides between its ends and the colours follow it.
+            let at = knob_at(button, on);
+            let off_track = mix(p.paper, p.soft, if hot { 0.18 } else { 0.0 });
+            let off_mark = if hot { p.ink } else { p.soft };
+            let track = mix(off_track, p.accent, at);
+            let edge = mix(off_mark, p.accent, at);
             rounded(dc, RECT { left: area.left, top, right: area.left + w, bottom: top + h }, track, Some((edge, 1)), h);
-            let knob = if on { p.on_accent } else if hot { p.ink } else { p.soft };
+            let knob = mix(off_mark, p.on_accent, at);
             let size = self.px(12);
-            let x = if on { area.left + w - self.px(4) - size } else { area.left + self.px(4) };
+            let travel = w - self.px(8) - size;
+            let x = area.left + self.px(4) + (travel as f64 * at).round() as i32;
             let y = top + (h - size) / 2;
             rounded(dc, RECT { left: x, top: y, right: x + size, bottom: y + size }, knob, None, size);
             SetTextColor(dc, gdi(if off { p.soft } else { p.ink }));
@@ -437,6 +500,29 @@ pub unsafe fn bring_forward(class: PCWSTR) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_slides_smoothly_from_end_to_end() {
+        assert_eq!(glide(None), 1.0);
+        assert_eq!(glide(Some(0.0)), 0.0);
+        assert_eq!(glide(Some(GLIDE_MS)), 1.0);
+        assert_eq!(glide(Some(GLIDE_MS * 3.0)), 1.0);
+        assert!((glide(Some(GLIDE_MS / 2.0)) - 0.5).abs() < 1e-9);
+        let steps: Vec<f64> = (0..=16).map(|i| glide(Some(GLIDE_MS * i as f64 / 16.0))).collect();
+        assert!(steps.windows(2).all(|w| w[1] >= w[0]), "{steps:?}");
+        assert!(steps[1] < 0.05 && steps[15] > 0.95, "eases in and out: {steps:?}");
+    }
+
+    #[test]
+    fn a_switch_turned_back_mid_slide_starts_where_its_knob_is() {
+        // Halfway toward on, then turned off: the knob is still halfway, and goes on from there to off.
+        let gone = travelled(0.0, Some(GLIDE_MS / 2.0));
+        let from = 1.0 - gone;
+        let knob_off = |ms: f64| 1.0 - travelled(from, Some(ms));
+        assert!((knob_off(0.0) - gone).abs() < 1e-9, "no jump: {} then {}", gone, knob_off(0.0));
+        assert!(knob_off(GLIDE_MS / 4.0) < gone && knob_off(GLIDE_MS) == 0.0);
+        assert_eq!(travelled(1.0, Some(0.0)), 1.0, "a switch at rest stays where it is");
+    }
 
     #[test]
     fn words_stay_readable_in_light_and_dark() {

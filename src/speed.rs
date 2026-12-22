@@ -131,8 +131,24 @@ impl Drop for Handle {
     }
 }
 
-pub fn measure(spent: &mut u64) -> Option<f64> {
-    let path = HSTRING::from(format!("/__down?bytes={DOWNLOAD_BYTES}"));
+/// An answer that a server has begun to give. The parts are closed in this order.
+pub struct Answer {
+    request: Handle,
+    _connection: Handle,
+    _session: Handle,
+}
+
+impl Answer {
+    /// The next piece, by its length; 0 at the end.
+    pub fn read(&self, into: &mut [u8]) -> Option<usize> {
+        let mut got = 0u32;
+        unsafe { WinHttpReadData(self.request.0, into.as_mut_ptr() as *mut _, into.len() as u32, &mut got) }.ok()?;
+        Some(got as usize)
+    }
+}
+
+/// Asks a server for a page over https. None unless it says that all is well.
+pub fn get(host: PCWSTR, path: &HSTRING) -> Option<Answer> {
     unsafe {
         let session = Handle::new(WinHttpOpen(
             w!("taskbar-system-hud"),
@@ -142,11 +158,11 @@ pub fn measure(spent: &mut u64) -> Option<f64> {
             0,
         ))?;
         WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000).ok()?;
-        let connection = Handle::new(WinHttpConnect(session.0, HOST, 443, 0))?;
+        let connection = Handle::new(WinHttpConnect(session.0, host, 443, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
             w!("GET"),
-            &path,
+            path,
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
@@ -165,25 +181,26 @@ pub fn measure(spent: &mut u64) -> Option<f64> {
             std::ptr::null_mut(),
         )
         .ok()?;
-        if status != 200 {
-            return None;
-        }
-        let began = Instant::now();
-        let mut buffer = vec![0u8; 256 * 1024];
-        let mut total = 0u64;
-        let mut samples = vec![(0.0, 0u64)];
-        while began.elapsed() < LONGEST {
-            let mut got = 0u32;
-            WinHttpReadData(request.0, buffer.as_mut_ptr() as *mut _, buffer.len() as u32, &mut got).ok()?;
-            if got == 0 {
-                break;
-            }
-            total += got as u64;
-            *spent = total;
-            samples.push((began.elapsed().as_secs_f64(), total));
-        }
-        best_rate(&samples, WINDOW)
+        (status == 200).then_some(Answer { request, _connection: connection, _session: session })
     }
+}
+
+pub fn measure(spent: &mut u64) -> Option<f64> {
+    let answer = get(HOST, &HSTRING::from(format!("/__down?bytes={DOWNLOAD_BYTES}")))?;
+    let began = Instant::now();
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    let mut samples = vec![(0.0, 0u64)];
+    while began.elapsed() < LONGEST {
+        let got = answer.read(&mut buffer)?;
+        if got == 0 {
+            break;
+        }
+        total += got as u64;
+        *spent = total;
+        samples.push((began.elapsed().as_secs_f64(), total));
+    }
+    best_rate(&samples, WINDOW)
 }
 
 #[cfg(test)]

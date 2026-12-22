@@ -1,10 +1,14 @@
 [package]
 name = "taskbar-system-hud"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "CPU, RAM, GPU and network meters on the Windows 11 taskbar, and a headless logger for Linux"
 license = "MIT"
 publish = false
+
+[features]
+# Builds the Intel temperature service's own small program instead of the meters.
+temperature = []
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -12,6 +16,7 @@ windows = { version = "0.62", features = [
   "ApplicationModel_Activation",
   "Data_Json",
   "Foundation",
+  "Services_Store",
   "Storage",
   "Storage_Search",
   "Wdk_Graphics_Direct3D",
@@ -37,6 +42,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Com",
   "Win32_System_Console",
   "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_Performance",
   "Win32_System_ProcessStatus",

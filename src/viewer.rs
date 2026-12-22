@@ -98,7 +98,8 @@ pub fn show() {
             return;
         }
         let Some(window) = open() else { return };
-        let _ = ShowWindow(window, SW_SHOW);
+        let maximized = MAXIMIZED.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = ShowWindow(window, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = SetForegroundWindow(window);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -107,6 +108,25 @@ pub fn show() {
                 DispatchMessageW(&msg);
             }
         }
+    }
+}
+
+/// Puts the window where it was kept, if some of that is on a screen that is there now.
+unsafe fn restore(window: HWND, v: &[i32]) -> bool {
+    if !crate::kept::restore(window, v, (200, 150)) {
+        return false;
+    }
+    MAXIMIZED.store(v[4] == 1, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+/// Whether the window opens maximized, as it was when last closed.
+static MAXIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps where the window is and how large, for the next time it opens.
+unsafe fn keep_place(window: HWND) {
+    if let Some(v) = crate::kept::place_of(window).filter(|_| !cfg!(test)) {
+        crate::kept::save(LOG_AT, &v);
     }
 }
 
@@ -223,7 +243,18 @@ unsafe fn build(window: HWND) -> Option<()> {
 }
 
 /// A comfortable size in the middle of the screen, or as much of it as there is.
+/// Where the window was last and how large, kept between runs: its place when not maximized, in Windows' own
+/// terms, then 1 if it was maximized.
+const LOG_AT: crate::Name = w!("LogAt");
+
+/// Where it was last, if some of that is on a screen that is there now; otherwise in the middle, nine tenths of the
+/// screen at most. Tests neither read nor write the place.
 unsafe fn first_place(window: HWND) {
+    if let Some(v) = crate::kept::read_place(LOG_AT).filter(|_| !cfg!(test)) {
+        if restore(window, &v) {
+            return;
+        }
+    }
     let dpi = GetDpiForWindow(window).max(96) as i32;
     let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut screen);
@@ -272,7 +303,8 @@ unsafe fn arrange(window: HWND) {
                     .collect()
             })
             .collect();
-        let (places, bottom) = rows(&widths, area.right, look.scale);
+        let band = crate::band::tall(band_fit(window, &look, area.right).under);
+        let (places, bottom) = rows(&widths, area.right, look.scale, band);
         let choice = GetDlgItem(Some(window), OTHERS as i32).unwrap_or_default();
         for (part, (x, y, w)) in parts.into_iter().zip(places) {
             // The choice's height holds its list as well, when it is open.
@@ -290,19 +322,28 @@ unsafe fn arrange(window: HWND) {
     let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
-/// Contact us at the right end of the band, level with the middle of its words: its left, top, width and height.
+/// How the band fits the window's width: Contact us beside it, or under it in the middle.
+unsafe fn band_fit(window: HWND, look: &Look, right: i32) -> crate::band::Fit {
+    let beside = crate::settings::link_width(window, look) + look.px(24);
+    crate::band::fit(|v| look.px(v), right, beside)
+}
+
+/// Contact us at the right end of the band, level with the middle of its words, or in the middle under the band when
+/// there is no room beside it: its left, top, width and height.
 unsafe fn contact_at(window: HWND, look: &Look, right: i32) -> (i32, i32, i32, i32) {
     let wide = crate::settings::link_width(window, look);
     let tall = look.px(crate::band::LINK);
-    (right - look.px(12) - wide, look.px(crate::band::LEVEL) - tall / 2, wide, tall)
+    let under = band_fit(window, look, right).under;
+    let x = if under { (right - wide) / 2 } else { right - look.px(12) - wide };
+    (x, look.px(crate::band::link_top(under)), wide, tall)
 }
 
 /// Where each button goes: a group stays on one row when it can, and a row is begun when the next would not fit.
 /// Gives each button's left, top and width, and where the graphs begin, at the window's scale.
-fn rows(groups: &[Vec<i32>], right: i32, scale: f32) -> (Vec<(i32, i32, i32)>, i32) {
+fn rows(groups: &[Vec<i32>], right: i32, scale: f32, band: i32) -> (Vec<(i32, i32, i32)>, i32) {
     let px = |v: i32| (v as f32 * scale).round() as i32;
     let (edge, tall, gap) = (px(12), px(30), px(4));
-    let (mut x, mut y) = (edge, edge + px(crate::band::HEIGHT));
+    let (mut x, mut y) = (edge, edge + px(band));
     let mut places = Vec::new();
     for group in groups {
         let whole: i32 = group.iter().map(|w| w + gap).sum();
@@ -822,13 +863,18 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let _ = GetClientRect(window, &mut area);
                 FillRect(HDC(wp.0 as *mut _), &area, state.look.borrow().page);
                 let look = state.look.borrow();
-                let beside = area.right - contact_at(window, &look, area.right).0 + look.px(12);
+                let beside = crate::settings::link_width(window, &look) + look.px(24);
                 crate::band::paint(HDC(wp.0 as *mut _), &area, &look, beside);
                 return LRESULT(1);
             }
             WM_SIZE => {
                 arrange(window);
                 wish(window);
+            }
+            WM_MOVING if crate::kept::moving(window, &mut *(lp.0 as *mut RECT)) => return LRESULT(1),
+            WM_SIZING => {
+                crate::kept::sizing(window);
+                return DefWindowProcW(window, msg, wp, lp);
             }
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(window).max(96) as i32;
@@ -863,7 +909,10 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             WM_ENDSESSION if wp.0 != 0 => {
                 let _ = DestroyWindow(window);
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                keep_place(window);
+                PostQuitMessage(0);
+            }
             WM_NCDESTROY => {
                 drop(Box::from_raw(SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut State));
                 return DefWindowProcW(window, msg, wp, lp);
@@ -943,7 +992,7 @@ mod tests {
             for w in groups.iter().flatten() {
                 assert!(*w <= narrowest, "{language:?}: a button of {w}");
             }
-            let (places, _) = rows(&groups, 1120 - 16, 1.0);
+            let (places, _) = rows(&groups, 1120 - 16, 1.0, crate::band::HEIGHT);
             let lines: std::collections::HashSet<i32> = places.iter().map(|p| p.1).collect();
             assert!(lines.len() <= 2, "{language:?}: {} rows", lines.len());
             assert!(places.iter().all(|(x, _, w)| x + w <= 1120 - 16 - 12), "{language:?}");
@@ -951,6 +1000,33 @@ mod tests {
     }
 
     /// The ticks become the computers shown, in the list's order; with none ticked, this computer.
+    #[test]
+    #[ignore = "opens the log window for a moment, without reading or writing the registry"]
+    fn the_window_opens_where_it_was_kept() {
+        unsafe {
+            let window = open().expect("the log window");
+            let kept = [140, 90, 1040, 790, 0];
+            assert!(restore(window, &kept));
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            let mut r = RECT::default();
+            let _ = GetWindowRect(window, &mut r);
+            let again = crate::kept::place_of(window).unwrap();
+            println!("window {:?}, kept again {again:?}", (r.left, r.top, r.right, r.bottom));
+            // Snapped to the left half by hand: what is kept is where it is now, not where it was before the snap.
+            let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut screen);
+            let half = screen.rcWork;
+            let _ = SetWindowPos(window, None, half.left, half.top, (half.right - half.left) / 2, half.bottom - half.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            let mut moved = RECT::default();
+            let _ = GetWindowRect(window, &mut moved);
+            let snapped = crate::kept::place_of(window).unwrap();
+            let _ = DestroyWindow(window);
+            assert_eq!((r.left, r.top, r.right, r.bottom), (140, 90, 1040, 790));
+            assert_eq!(again[..5], [140, 90, 1040, 790, 0]);
+            assert_eq!(snapped[..4], [moved.left, moved.top, moved.right, moved.bottom]);
+        }
+    }
+
     #[test]
     fn the_ticked_computers_are_shown() {
         let names = vec!["nas".to_string(), "pi".to_string()];
@@ -980,7 +1056,7 @@ mod tests {
                     assert!(*w <= narrowest, "{dpi} {language:?}: a button of {w}");
                 }
                 let right = ((1120 - 16) as f32 * s) as i32;
-                let (places, _) = rows(&groups, right, s);
+                let (places, _) = rows(&groups, right, s, crate::band::HEIGHT);
                 let lines: std::collections::HashSet<i32> = places.iter().map(|p| p.1).collect();
                 assert!(lines.len() <= 2, "{dpi} {language:?}: {} rows", lines.len());
             }

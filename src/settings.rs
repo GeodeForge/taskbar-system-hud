@@ -18,7 +18,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::SystemServices::{SS_CENTER, SS_CENTERIMAGE, SS_EDITCONTROL, SS_LEFT, SS_NOPREFIX};
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_DOWN, VK_UP};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -65,7 +65,35 @@ static BAND_SHOWN: AtomicI32 = AtomicI32::new(BAND);
 fn band() -> i32 {
     BAND_SHOWN.load(Ordering::Relaxed)
 }
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
+const STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0 | WS_VSCROLL.0 | WS_CLIPCHILDREN.0);
+
+/// Where the content sits in the window, which a person sizes freely: this far from the left, in units at 100%, to
+/// centre it, and scrolled up this many pixels when the window is shorter than it.
+static SHIFT_X: AtomicI32 = AtomicI32::new(0);
+static SCROLL: AtomicI32 = AtomicI32::new(0);
+/// Whether Contact us sits under the band, for want of room beside it.
+static CONTACT_UNDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the window opens maximized, as it was when last closed.
+static MAXIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set while the layout is being made, so that the scroll bar it shows or hides does not start it again.
+static LAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The least height a person can make the window, at 100%.
+const LEAST_HIGH: i32 = 320;
+
+/// A place in the content, at 100%, in the window's pixels.
+fn at_x(look: &Look, x: i32) -> i32 {
+    look.px(x + SHIFT_X.load(Ordering::Relaxed))
+}
+
+fn at_y(look: &Look, y: i32) -> i32 {
+    look.px(y + band()) - SCROLL.load(Ordering::Relaxed)
+}
+
+/// A point in the window's pixels, as a place in the content at 100%.
+fn content_point(look: &Look, x: i32, y: i32) -> (i32, i32) {
+    ((x as f32 / look.scale) as i32 - SHIFT_X.load(Ordering::Relaxed), ((y + SCROLL.load(Ordering::Relaxed)) as f32 / look.scale) as i32 - band())
+}
 
 /// A little more than the 40 KB that a full day of real readings comes to.
 const DAY_KB: f64 = 45.0;
@@ -254,13 +282,20 @@ pub fn show() {
         let Ok(window) = made else { return };
         // The shortcut letters are underlined only once Alt is pressed, as in Windows' own windows.
         SendMessageW(window, WM_CHANGEUISTATE, Some(WPARAM((UIS_INITIALIZE | (UISF_HIDEACCEL | UISF_HIDEFOCUS) << 16) as usize)), None);
-        let _ = ShowWindow(window, SW_SHOW);
+        let _ = ShowWindow(window, if MAXIMIZED.load(Ordering::Relaxed) { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = SetForegroundWindow(window);
         let mut msg = MSG::default();
+        let mut focus = HWND::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if !IsDialogMessageW(window, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            // A part reached with the keyboard is scrolled into view.
+            let now = GetFocus();
+            if now != focus {
+                focus = now;
+                show_part(window, now);
             }
         }
     }
@@ -450,7 +485,7 @@ unsafe fn create(window: HWND) -> Option<()> {
     }
     can_save(window);
     place(window);
-    arrange(window);
+    layout(window);
     explain(window);
     warn(window);
     let _ = SetFocus(Some(item(window, TOP)));
@@ -484,7 +519,7 @@ unsafe fn show_rows(window: HWND) {
     }
     let Some(look) = state.look.try_borrow().ok() else { return };
     let (x, y, w, h) = moved((TRACK.0 - 2, TRACK.1, TRACK.2 + 4, TRACK.3), one_column());
-    let r = RECT { left: look.px(x), top: look.px(y + band()), right: look.px(x + w), bottom: look.px(y + h + band()) };
+    let r = RECT { left: at_x(&look, x), top: at_y(&look, y), right: at_x(&look, x + w), bottom: at_y(&look, y + h) };
     let _ = InvalidateRect(Some(window), Some(&r), true);
 }
 
@@ -535,7 +570,7 @@ unsafe fn arrange(window: HWND) {
     let mut moves = Vec::new();
     for (id, kind, _, _) in ITEMS {
         let (x, y, w, h) = inside(kind, frame(id));
-        moves.push((item(window, id), kind, (look.px(x), look.px(y + band()), look.px(w), look.px(h))));
+        moves.push((item(window, id), kind, (at_x(&look, x), at_y(&look, y), look.px(w), look.px(h))));
     }
     let (font, row, line) = (look.text, look.px(28), look.px(26));
     drop(look);
@@ -573,9 +608,20 @@ fn outer(dpi: u32, band: i32, one: bool) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-/// In the middle of the screen it opened on, as large as its content.
+/// Where the window was last and how large, kept between runs, then 1 if it was maximized.
+const SETTINGS_AT: crate::Name = w!("SettingsAt");
+
+/// Where it was last and as large, if that screen is still there; otherwise in the middle of the screen it opened on,
+/// as large as its content where that fits. Tests neither read nor write the place.
 unsafe fn place(window: HWND) {
     let dpi = GetDpiForWindow(window).max(GetDpiForSystem().min(96));
+    if let Some(v) = crate::kept::read_place(SETTINGS_AT).filter(|_| !cfg!(test)) {
+        let least = (outer(dpi, crate::band::tall(true), true).0, scaled(LEAST_HIGH, dpi));
+        if crate::kept::restore(window, &v, least) {
+            MAXIMIZED.store(v[4] == 1, Ordering::Relaxed);
+            return;
+        }
+    }
     let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut screen);
     let room = screen.rcWork;
@@ -583,13 +629,114 @@ unsafe fn place(window: HWND) {
     // The test's picture can ask for one column on any screen.
     #[cfg(test)]
     let one = one || std::env::var("HUD_PICTURE_ONE").is_ok();
-    ONE_COLUMN.store(one, Ordering::Relaxed);
-    let fits = outer(dpi, BAND, one).1 <= room.bottom - room.top;
-    BAND_SHOWN.store(if fits { BAND } else { 0 }, Ordering::Relaxed);
-    let (w, h) = outer(dpi, band(), one);
+    let (w, h) = outer(dpi, crate::band::tall(one), one);
+    // Shorter than its content, it has room across for the scroll bar too.
+    let bar = if h > room.bottom - room.top { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) } else { 0 };
+    let (w, h) = ((w + bar).min(room.right - room.left), h.min(room.bottom - room.top));
     let x = (room.left + (room.right - room.left - w) / 2).max(room.left);
     let y = (room.top + (room.bottom - room.top - h) / 2).max(room.top);
     let _ = SetWindowPos(window, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+/// Fits the content to the window as it is now: two columns where they fit across, else one; centred; Contact us
+/// beside the band or under it; and a scroll bar when the window is shorter than the content.
+unsafe fn layout(window: HWND) {
+    if LAYING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(state) = state(window) {
+        let look = state.look.borrow();
+        let mut client = RECT::default();
+        let _ = GetClientRect(window, &mut client);
+        // Two columns when they fit across without a scroll bar and down, or across beside one; the scroll bar's
+        // width is counted as room while it shows, so that it alone never turns a wide window to one column.
+        let bar = GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window).max(96));
+        let shown = GetWindowLongW(window, GWL_STYLE) as u32 & WS_VSCROLL.0 != 0;
+        let full = client.right + if shown { bar } else { 0 };
+        let one = !two_columns(full, client.bottom, bar, &look);
+        #[cfg(test)]
+        let one = one || std::env::var("HUD_PICTURE_ONE").is_ok();
+        ONE_COLUMN.store(one, Ordering::Relaxed);
+        let (wide, high) = if one { (ONE_WIDE, ONE_HIGH) } else { (WIDE, HIGH) };
+        let across = (client.right as f32 / look.scale) as i32;
+        SHIFT_X.store(((across - wide) / 2).max(0), Ordering::Relaxed);
+        CONTACT_WIDE.store((link_width(window, &look) as f32 / look.scale).ceil() as i32, Ordering::Relaxed);
+        let beside = look.px(20 + 12 + CONTACT_WIDE.load(Ordering::Relaxed));
+        let under = crate::band::fit(|v| look.px(v), look.px(wide), beside).under;
+        CONTACT_UNDER.store(under, Ordering::Relaxed);
+        BAND_SHOWN.store(crate::band::tall(under), Ordering::Relaxed);
+        let content = look.px(high + band());
+        let scroll = SCROLL.load(Ordering::Relaxed).clamp(0, (content - client.bottom).max(0));
+        SCROLL.store(scroll, Ordering::Relaxed);
+        let info = SCROLLINFO {
+            cbSize: size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            nMin: 0,
+            nMax: content - 1,
+            nPage: client.bottom.max(0) as u32,
+            nPos: scroll,
+            ..Default::default()
+        };
+        drop(look);
+        SetScrollInfo(window, SB_VERT, &info, true);
+        arrange(window);
+        let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+    LAYING.store(false, Ordering::SeqCst);
+    // Showing or hiding the scroll bar changed the width: centred again in it.
+    let mut client = RECT::default();
+    let _ = GetClientRect(window, &mut client);
+    if let Some(state) = state(window) {
+        let wide = if one_column() { ONE_WIDE } else { WIDE };
+        let across = (client.right as f32 / state.look.borrow().scale) as i32;
+        if ((across - wide) / 2).max(0) != SHIFT_X.load(Ordering::Relaxed) && !cfg!(test) {
+            layout(window);
+        }
+    }
+}
+
+/// Whether two columns fit a window's inside, `full` pixels across counting a scroll bar's room and `down` high: across
+/// and down with no scroll bar, or across beside one.
+fn two_columns(full: i32, down: i32, bar: i32, look: &Look) -> bool {
+    let (wide, high) = (look.px(WIDE), look.px(HIGH + crate::band::tall(false)));
+    (full >= wide && down >= high) || full - bar >= wide
+}
+
+/// Scrolls the content to `to` pixels from its top, as far as it goes.
+unsafe fn scroll_window(window: HWND, to: i32) {
+    let mut info = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+    let _ = GetScrollInfo(window, SB_VERT, &mut info);
+    let most = (info.nMax + 1 - info.nPage as i32).max(0);
+    let to = to.clamp(0, most);
+    if to == SCROLL.load(Ordering::Relaxed) {
+        return;
+    }
+    SCROLL.store(to, Ordering::Relaxed);
+    info.fMask = SIF_POS;
+    info.nPos = to;
+    SetScrollInfo(window, SB_VERT, &info, true);
+    arrange(window);
+    let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+/// Scrolls a part into view, when the window is shorter than the content.
+unsafe fn show_part(window: HWND, part: HWND) {
+    if part.is_invalid() || !IsChild(window, part).as_bool() {
+        return;
+    }
+    let mut r = RECT::default();
+    let mut client = RECT::default();
+    let _ = GetWindowRect(part, &mut r);
+    let _ = GetClientRect(window, &mut client);
+    let mut top_left = POINT { x: r.left, y: r.top };
+    let _ = ScreenToClient(window, &mut top_left);
+    let (top, bottom) = (top_left.y, top_left.y + r.bottom - r.top);
+    let now = SCROLL.load(Ordering::Relaxed);
+    if top < 0 {
+        scroll_window(window, now + top - 8);
+    } else if bottom > client.bottom {
+        scroll_window(window, now + bottom - client.bottom + 8);
+    }
 }
 
 fn room_text(bytes: f64) -> String {
@@ -665,7 +812,7 @@ unsafe fn warn(window: HWND) {
     if let Some(state) = state(window) {
         let look = state.look.borrow();
         let (x, y, w, h) = frame(WARNING);
-        let r = RECT { left: look.px(x - 24), top: look.px(y + band()), right: look.px(x + w), bottom: look.px(y + h + band()) };
+        let r = RECT { left: at_x(&look, x - 24), top: at_y(&look, y), right: at_x(&look, x + w), bottom: at_y(&look, y + h) };
         let _ = InvalidateRect(Some(window), Some(&r), true);
     }
 }
@@ -692,7 +839,10 @@ fn placed(id: usize, one: bool) -> Area {
         MACHINE if one => (20, 486, 440, 20),
         CONTACT if band() > 0 => {
             let wide = CONTACT_WIDE.load(Ordering::Relaxed);
-            (if one { ONE_WIDE } else { WIDE } - 20 - wide, crate::band::LEVEL - crate::band::LINK / 2 - BAND, wide, crate::band::LINK)
+            let all = if one { ONE_WIDE } else { WIDE };
+            let under = CONTACT_UNDER.load(Ordering::Relaxed);
+            let x = if under { (all - wide) / 2 } else { all - 20 - wide };
+            (x, crate::band::link_top(under) - band(), wide, crate::band::LINK)
         }
         CONTACT if one => (36, FOOT + UNDER.1 - FOOT_UP, 200, 32),
         CONTACT => (ALT_AT.load(Ordering::Relaxed), FOOT, 200, 32),
@@ -856,7 +1006,7 @@ unsafe fn redraw_frame(window: HWND, id: usize) {
     let Some(state) = state(window) else { return };
     let look = state.look.borrow();
     let (x, y, w, h) = frame(id);
-    let r = RECT { left: look.px(x - 2), top: look.px(y - 2 + band()), right: look.px(x + w + 2), bottom: look.px(y + h + 2 + band()) };
+    let r = RECT { left: at_x(&look, x - 2), top: at_y(&look, y - 2), right: at_x(&look, x + w + 2), bottom: at_y(&look, y + h + 2) };
     let _ = InvalidateRect(Some(window), Some(&r), true);
 }
 
@@ -908,20 +1058,22 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 if let Some(state) = state(window) {
                     let mut at = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
                     let _ = ScreenToClient(window, &mut at);
-                    let scale = state.look.borrow().scale;
-                    let (x, y) = ((at.x as f32 / scale) as i32, (at.y as f32 / scale) as i32 - band());
+                    let (x, y) = content_point(&state.look.borrow(), at.x, at.y);
+                    let notches = crate::panel::wheel_steps(&WHEEL_LEFT, ((wp.0 >> 16) & 0xffff) as i16 as isize);
                     if on_list(x, y) {
-                        let notches = crate::panel::wheel_steps(&WHEEL_LEFT, ((wp.0 >> 16) & 0xffff) as i16 as isize);
                         scroll_to(window, state.top.get() as isize - notches);
-                        return LRESULT(0);
+                    } else {
+                        // Elsewhere the wheel scrolls the window, when it is shorter than what it holds.
+                        let step = state.look.borrow().px(60) as isize;
+                        scroll_window(window, SCROLL.load(Ordering::Relaxed) - (notches * step) as i32);
                     }
+                    return LRESULT(0);
                 }
             }
             WM_LBUTTONDOWN => {
                 // A click on the scroll bar above or below its thumb moves the list by a page.
                 if let Some(state) = state(window) {
-                    let scale = state.look.borrow().scale;
-                    let (x, y) = (((lp.0 & 0xffff) as i16 as f32 / scale) as i32, (((lp.0 >> 16) & 0xffff) as i16 as f32 / scale) as i32 - band());
+                    let (x, y) = content_point(&state.look.borrow(), (lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
                     let (tx, ty, tw, th) = moved(TRACK, one_column());
                     if x >= tx - 6 && x < tx + tw + 6 && y >= ty && y < ty + th {
                         let (from, long) = thumb(state.top.get());
@@ -1000,9 +1152,7 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     let r = &*(lp.0 as *const RECT);
                     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                     let _ = SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
-                    // The new screen may be too short for the band, or have room for it again.
-                    place(window);
-                    arrange(window);
+                    layout(window);
                     drop(old);
                     let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
                 }
@@ -1019,11 +1169,44 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     }
                 }
             }
+            WM_SIZE if wp.0 as u32 != SIZE_MINIMIZED => layout(window),
+            WM_MOVING if crate::kept::moving(window, &mut *(lp.0 as *mut RECT)) => return LRESULT(1),
+            WM_SIZING => crate::kept::sizing(window),
+            WM_GETMINMAXINFO => {
+                // No narrower than one column, so nothing is cut off at the sides.
+                let dpi = GetDpiForWindow(window).max(96);
+                let limits = &mut *(lp.0 as *mut MINMAXINFO);
+                let (w, _) = outer(dpi, crate::band::tall(true), true);
+                limits.ptMinTrackSize = POINT { x: w + GetSystemMetricsForDpi(SM_CXVSCROLL, dpi), y: scaled(LEAST_HIGH, dpi) };
+            }
+            WM_VSCROLL => {
+                if let Some(state) = state(window) {
+                    let mut info = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+                    let _ = GetScrollInfo(window, SB_VERT, &mut info);
+                    let line = state.look.borrow().px(60);
+                    let now = SCROLL.load(Ordering::Relaxed);
+                    let to = match SCROLLBAR_COMMAND((wp.0 & 0xffff) as i32) {
+                        SB_LINEUP => now - line,
+                        SB_LINEDOWN => now + line,
+                        SB_PAGEUP => now - info.nPage as i32,
+                        SB_PAGEDOWN => now + info.nPage as i32,
+                        SB_THUMBTRACK | SB_THUMBPOSITION => info.nTrackPos,
+                        SB_TOP => 0,
+                        SB_BOTTOM => i32::MAX,
+                        _ => now,
+                    };
+                    scroll_window(window, to);
+                }
+                return LRESULT(0);
+            }
             WM_ENDSESSION if wp.0 != 0 => {
                 let _ = DestroyWindow(window);
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                if let Some(v) = crate::kept::place_of(window).filter(|_| !cfg!(test)) {
+                    crate::kept::save(SETTINGS_AT, &v);
+                }
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
@@ -1056,16 +1239,12 @@ unsafe fn paint_back(window: HWND, dc: HDC, look: &Look) {
     let mut all = RECT::default();
     let _ = GetClientRect(window, &mut all);
     FillRect(dc, &all, look.page);
-    if band() > 0 {
-        crate::band::paint(dc, &all, look, look.px(20 + 12 + CONTACT_WIDE.load(Ordering::Relaxed)));
-    }
+    // The band goes with the content: as wide as it, and scrolled with it.
+    let wide = if one_column() { ONE_WIDE } else { WIDE };
+    let strip = RECT { left: at_x(look, 0), top: at_y(look, -band()), right: at_x(look, wide), bottom: at_y(look, 0) };
+    crate::band::paint(dc, &strip, look, look.px(20 + 12 + CONTACT_WIDE.load(Ordering::Relaxed)));
     let p = &look.palette;
-    let px = |x: i32, y: i32, w: i32, h: i32| RECT {
-        left: look.px(x),
-        top: look.px(y + band()),
-        right: look.px(x + w),
-        bottom: look.px(y + h + band()),
-    };
+    let px = |x: i32, y: i32, w: i32, h: i32| RECT { left: at_x(look, x), top: at_y(look, y), right: at_x(look, x + w), bottom: at_y(look, y + h) };
     for (glyph, title, area) in CARDS {
         let (x, y, w, h) = moved(area, one_column());
         rounded(dc, px(x, y, w, h), p.paper, Some((if p.dark { p.grid } else { mix(p.grid, p.edge, 0.3) }, 1)), look.px(12));
@@ -1396,6 +1575,19 @@ mod tests {
     /// The list of other computers shows three rows at a time over sixteen, under this computer's own row; its thumb
     /// runs from the top of the track to
     /// the bottom, and the widest row number fits its place.
+    /// The owner's report, 2026-12-22: a window opened just wide enough for two columns showed one, because the scroll bar
+    /// it had before its first layout took some of the width.
+    #[test]
+    fn a_scroll_bar_alone_never_turns_a_wide_window_to_one_column() {
+        let look = Look::new_in(144, Lang::En);
+        let (wide, high) = (look.px(WIDE), look.px(HIGH + crate::band::tall(false)));
+        let bar = 26;
+        assert!(two_columns(wide, high, bar, &look), "exactly wide and high enough");
+        assert!(two_columns(wide + bar, high - 100, bar, &look), "short, with room for the scroll bar");
+        assert!(!two_columns(wide, high - 100, bar, &look), "short, and the scroll bar would cover the right-hand column");
+        assert!(!two_columns(wide - 1, high + 500, bar, &look));
+    }
+
     #[test]
     fn the_list_scrolls_through_sixteen() {
         assert_eq!((OTHERS, SLOTS), (16, 3));
@@ -1505,6 +1697,10 @@ mod tests {
                 let window = if std::env::var("SETTINGS_LOGS").is_ok() { crate::viewer::open().unwrap() } else if limits.is_some() { crate::limits::open(HWND::default(), &rows).unwrap() } else { CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME, CLASS, &HSTRING::from(tr(TITLE)), STYLE, 0, 0, 0, 0, None, None, Some(instance), None).unwrap() };
                 // Not brought forward, so that it takes no key meant for another window.
                 let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                // SETTINGS_SIZE gives the window a size of its own, "width,height" in pixels, as a person drags it.
+                if let Some((w, h)) = std::env::var("SETTINGS_SIZE").ok().and_then(|v| v.split_once(',').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
+                    let _ = SetWindowPos(window, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
                 let started = std::time::Instant::now();
                 let mut msg = MSG::default();
                 while started.elapsed().as_millis() < 1500 {

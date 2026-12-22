@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
@@ -25,6 +26,7 @@ const NEW: &str = texts!("Install Taskbar System HUD?\n\n\
     You can remove them in Settings, under Apps.\n\n\
     No: the meters open this once and nothing is installed.");
 const NOT_INSTALLED: &str = texts!("Taskbar System HUD could not be installed. If the meters, their logs, their settings or an assistant that reads the log are open, close them and try again.");
+const NOT_CLOSED: &str = texts!("Taskbar System HUD could not be installed, because the meters that are open now were started as an administrator and this setup may not close them.\n\nRight-click the meters on the taskbar and choose \"Close the meters\". Then open this file again.");
 const NOT_OPENED: &str = texts!("Taskbar System HUD is installed, but Windows did not open it. You can try it from the Start menu.");
 const SERVICE_STAYS: &str = texts!("The Intel CPU temperature service is still there, because removing it needs approval. \
     Do you want to remove the meters without it?\n\n\
@@ -93,8 +95,31 @@ fn replace_question(before: &str) -> String {
 }
 
 /// Starts the installed program from its own folder, so that it does not keep the download's folder in use.
+/// A setup that was started as an administrator has Explorer open it, so that the meters get the person's ordinary rights.
 fn open(installed: &Path) -> Option<()> {
-    std::process::Command::new(installed).current_dir(installed.parent()?).spawn().ok().map(|_| ())
+    let mut start = if as_administrator() {
+        let mut explorer = std::process::Command::new(known_folder(&FOLDERID_Windows)?.join("explorer.exe"));
+        explorer.arg(installed);
+        explorer
+    } else {
+        std::process::Command::new(installed)
+    };
+    start.current_dir(installed.parent()?).spawn().ok().map(|_| ())
+}
+
+fn as_administrator() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut raised = TOKEN_ELEVATION::default();
+        let mut size = 0;
+        let into = Some(&mut raised as *mut _ as *mut _);
+        let known = GetTokenInformation(token, TokenElevation, into, size_of::<TOKEN_ELEVATION>() as u32, &mut size);
+        let _ = CloseHandle(token);
+        known.is_ok() && raised.TokenIsElevated != 0
+    }
 }
 
 /// The version in the list of installed apps. An uninstall takes it away first, so a program file without it is
@@ -166,6 +191,13 @@ impl Drop for Running {
     }
 }
 
+impl Running {
+    /// Windows drops what an ordinary program sends to the window of one that runs as an administrator.
+    fn refuses(&self) -> bool {
+        unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_err_and(|e| e.code() == ERROR_ACCESS_DENIED.to_hresult())
+    }
+}
+
 fn running() -> Option<Running> {
     unsafe {
         let window = FindWindowExW(Some(crate::taskbar()?), None, crate::WIDGET_CLASS, None).ok()?;
@@ -228,6 +260,18 @@ fn close_windows() -> bool {
     })
 }
 
+/// Whether the meters are open within some seconds of being started.
+fn opened_soon() -> bool {
+    let began = Instant::now();
+    while !meters_open() {
+        if began.elapsed() > CLOSING {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    true
+}
+
 fn meters_open() -> bool {
     unsafe {
         match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, crate::ONLY_ONE) {
@@ -244,8 +288,11 @@ fn install() -> Result<(), &'static str> {
     let path = installed_path().ok_or(NOT_INSTALLED)?;
     let first = installed_version().is_none() || !path.exists();
     let bytes = Image::hold().and_then(|mut i| i.bytes()).ok_or(NOT_INSTALLED)?;
-    if !close_windows() || !close_meters() {
+    if !close_windows() {
         return Err(NOT_INSTALLED);
+    }
+    if !close_meters() {
+        return Err(if running().is_some_and(|m| m.refuses()) { NOT_CLOSED } else { NOT_INSTALLED });
     }
     if !crate::connector::close_all() || put(&path, &bytes).is_none() {
         // What was there before is still whole, so it is opened again.
@@ -258,7 +305,16 @@ fn install() -> Result<(), &'static str> {
     }
     list_in_settings(&path, bytes.len());
     make_shortcut(&path);
-    open(&path).ok_or(NOT_OPENED)
+    open(&path).ok_or(NOT_OPENED)?;
+    // Through Explorer, a start can be lost without a word, so the meters are looked for (review 110 F8).
+    if !opened_soon() {
+        return Err(NOT_OPENED);
+    }
+    if crate::helper::worth_offering() {
+        // Asked by the installed program, because approval is only sought for a file that nobody else can change.
+        let _ = std::process::Command::new(&path).arg(crate::helper::OFFER).spawn();
+    }
+    Ok(())
 }
 
 fn put(path: &Path, bytes: &[u8]) -> Option<()> {

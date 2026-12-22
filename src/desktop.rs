@@ -20,6 +20,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -40,10 +41,15 @@ const MENU_TOP_SPEED: usize = 4;
 const MENU_MODULES: usize = 10;
 const MODULES_NAME: PCWSTR = w!("Meters");
 const MENU_INSTALL: usize = 5;
+const MENU_NEWS: usize = 40;
 const ONLY_ONE: PCWSTR = w!("Local\\TaskbarSystemHudOnlyOne");
+const NO_METERS: &str = texts!("Taskbar System HUD is already running, but its meters are not on the taskbar.\n\nIf they do not appear within a minute, restart the computer, or end \"Taskbar System HUD\" in Task Manager and open it again.");
 const WIDGET_CLASS: PCWSTR = w!("TaskbarSystemHud");
 const MENU_HEAT: usize = 20;
 const MENU_CPU_HEAT: usize = 30;
+const MENU_HEAT_HELP: usize = 31;
+/// The part of the readme that says where the processor temperature can come from.
+const HEAT_HELP: PCWSTR = w!("https://github.com/GeodeForge/taskbar-system-hud#processor-temperature");
 const MENU_GRAPHS: usize = 8;
 const GRAPHS_NAME: PCWSTR = w!("Graphs");
 const MENU_PANEL: usize = 9;
@@ -64,6 +70,8 @@ fn modules() -> Modules {
 }
 
 static HEAT: AtomicU8 = AtomicU8::new(0);
+/// Whether there was a processor temperature the last time.
+static HEAT_KNOWN: AtomicBool = AtomicBool::new(false);
 /// Explorer started again, so the icon by the clock is put back.
 static EXPLORER_AGAIN: AtomicBool = AtomicBool::new(false);
 static EXPLORER_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -363,7 +371,12 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
             amd_next = tick + GPU_RETRY;
         }
         let zone_heat = zones.as_mut().and_then(|z| z.read());
-        let cpu_heat = helper::read().or(amd_heat).or(zone_heat);
+        // The surest source first. The zone that Windows reports may be another part's, so it comes last.
+        let cpu_heat = helper::read()
+            .or(amd_heat)
+            .or_else(|| if cpu_heat_shown { afterburner::read() } else { None })
+            .or(zone_heat);
+        HEAT_KNOWN.store(cpu_heat.is_some(), Ordering::SeqCst);
 
         // What another computer may read, if this one shares its meters (share.rs): only the meters turned on here, and
         // temperatures only as the meters show them (review030 F8).
@@ -606,12 +619,21 @@ unsafe fn show_menu() {
                 let check = if *choice == unit { MF_CHECKED } else { MF_UNCHECKED };
                 let _ = AppendMenuW(heat, MF_STRING | check, MENU_HEAT + i, &HSTRING::from(lang::tr(name)));
             }
-            // The Store does not take a program that asks for administrator rights. Its copy still shows the reading
-            // of a service that the download has added.
-            if !store::packaged() && (helper_added || helper::offered()) {
-                let check = if helper_added { MF_CHECKED } else { MF_UNCHECKED };
+            // Nothing to choose while there is a temperature, wherever it comes from. The Store does not take a program
+            // that asks for administrator rights, so its copy opens the page with the service's own small program.
+            let missing = unit != Unit::Off && shown.has(CPU) && !HEAT_KNOWN.load(Ordering::SeqCst);
+            let line = if helper_added && !store::packaged() {
+                Some((MENU_CPU_HEAT, texts!("Remove the Intel temperature service (Windows asks for approval)")))
+            } else if missing && !store::packaged() && helper::offered() {
+                Some((MENU_CPU_HEAT, texts!("Get the CPU temperature (Windows asks for approval)")))
+            } else if missing {
+                Some((MENU_HEAT_HELP, texts!("Get the CPU temperature (opens a web page)")))
+            } else {
+                None
+            };
+            if let Some((item, text)) = line {
                 let _ = AppendMenuW(heat, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(heat, MF_STRING | check, MENU_CPU_HEAT, &HSTRING::from(lang::tr("Intel CPU temperature (Windows asks for approval)")));
+                let _ = AppendMenuW(heat, MF_STRING, item, &HSTRING::from(lang::tr(text)));
             }
             let _ = AppendMenuW(menu, MF_POPUP, heat.0 as usize, &HSTRING::from(lang::tr("Temperature")));
         }
@@ -643,6 +665,8 @@ unsafe fn show_menu() {
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &HSTRING::from(lang::tr("Settings")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING | check, MENU_STARTUP, &HSTRING::from(lang::tr("Start with Windows")));
+        let news_check = if news::on() { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(menu, MF_STRING | news_check, MENU_NEWS, &HSTRING::from(lang::tr("Tell me when there is a new version")));
         if !store::packaged() && !setup::is_installed() {
             let _ = AppendMenuW(menu, MF_STRING, MENU_INSTALL, &HSTRING::from(lang::tr("Install and start with Windows")));
         }
@@ -674,6 +698,9 @@ unsafe fn show_menu() {
                 }
             }
             MENU_CPU_HEAT => helper::ask_windows(!helper_added),
+            MENU_HEAT_HELP => {
+                ShellExecuteW(None, w!("open"), HEAT_HELP, None, None, SW_SHOWNORMAL);
+            }
             MENU_GRAPHS => {
                 if save_number(GRAPHS_NAME, !graphs as u32) {
                     GRAPHS.store(!graphs, Ordering::SeqCst);
@@ -698,6 +725,11 @@ unsafe fn show_menu() {
             }
             MENU_LOGS => open_window(viewer::CLASS, viewer::ASK),
             MENU_SETTINGS => open_window(settings::CLASS, settings::ASK),
+            MENU_NEWS => {
+                if !news::set_on(!news::on()) {
+                    say_not_saved();
+                }
+            }
             MENU_INSTALL => setup::install_this(),
             MENU_MEASURE => speed::measure_now(),
             MENU_CLOSE => PostQuitMessage(0),
@@ -753,12 +785,18 @@ unsafe fn open_window(class: PCWSTR, ask: &str) {
     }
 }
 
-unsafe fn open_running_menu() {
-    let Some(tray) = taskbar() else { return };
-    if let Ok(running) = FindWindowExW(Some(tray), None, WIDGET_CLASS, None) {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let _ = PostMessageW(Some(running), WM_RBUTTONUP, WPARAM(0), LPARAM(0));
+/// Opens the menu of the meters that are already running. False when no meters are on the taskbar, after waiting a
+/// few seconds for meters that are just starting.
+unsafe fn open_running_menu() -> bool {
+    for _ in 0..20 {
+        if let Some(running) = taskbar().and_then(|tray| FindWindowExW(Some(tray), None, WIDGET_CLASS, None).ok()) {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = PostMessageW(Some(running), WM_RBUTTONUP, WPARAM(0), LPARAM(0));
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    false
 }
 
 extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -843,6 +881,8 @@ impl Widget {
             None,
         )
         .ok()?;
+        // Meters that were started as an administrator still close when an ordinary setup asks them to.
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_CLOSE, MSGFLT_ALLOW, None);
         let tips = make_tips(hwnd);
         let want = Want { modules: Modules::ALL, warm: 0, graphs: true, tall: false, small: 0, short: 0, mini: 0, named: false };
         Some(Widget { hwnd, tray, painter: None, placed: (0, 0, 0), layout: Layout::Hidden, want, readings: Readings::default(), tips })
@@ -978,6 +1018,12 @@ fn main() {
         Some(connector::ASK) => return connector::serve(),
         _ => {}
     }
+    if cfg!(feature = "temperature") {
+        if !helper::run_if_asked() {
+            helper::alone();
+        }
+        return;
+    }
     if !store::packaged() && (helper::run_if_asked() || matches!(setup::begin(), setup::Next::Finished)) {
         return;
     }
@@ -985,8 +1031,10 @@ fn main() {
         let _only = CreateMutexW(None, false, ONLY_ONE);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // The download and the copy from the Store may both start at sign-in. Nobody asked for the menu then.
-            if !store::started_at_sign_in() && !setup::just_opened() {
-                open_running_menu();
+            if !store::started_at_sign_in() && !setup::just_opened() && !open_running_menu() {
+                // The other copy holds the place but has no meters on the taskbar: the person is told, rather than
+                // nothing happening (the owner's report from a computer that needed a restart, 2026-12-22).
+                MessageBoxW(None, &HSTRING::from(lang::tr(NO_METERS)), w!("Taskbar System HUD"), MB_ICONWARNING | MB_SETFOREGROUND);
             }
             return;
         }
@@ -1014,6 +1062,7 @@ fn main() {
         if store::packaged() {
             store::come_back_after_an_update();
         }
+        news::start();
         choices::reload();
         log::start();
         remote::start();
@@ -1040,6 +1089,9 @@ fn main() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == panel::OPEN && msg.hwnd.is_invalid() {
+                if msg.wParam.0 == panel::NOTICE_CLICK && news::clicked() {
+                    continue;
+                }
                 let r = shared.lock().unwrap().clone();
                 // Above the icon when it was clicked, else above the meters, or above the icon while they are hidden.
                 let from_icon = msg.wParam.0 == panel::ICON_CLICK || msg.wParam.0 == panel::NOTICE_CLICK;
@@ -1079,11 +1131,7 @@ fn main() {
                     if EXPLORER_AGAIN.swap(false, Ordering::SeqCst) {
                         t.again(&shared.lock().unwrap());
                     }
-                    if let Some(notice) = crate::alert::take(std::time::Instant::now()) {
-                        if !t.notify(&notice) {
-                            crate::alert::give_back(&notice);
-                        }
-                    }
+                    news::next(std::time::Instant::now(), |text, warning| t.notify(text, warning));
                     if seq != tray_seq {
                         tray_seq = seq;
                         let r = shared.lock().unwrap();

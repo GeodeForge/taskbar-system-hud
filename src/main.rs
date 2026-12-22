@@ -26,6 +26,8 @@ type Name = windows::core::PCWSTR;
 #[cfg(unix)]
 type Name = &'static str;
 
+#[cfg(windows)]
+mod afterburner;
 mod alert;
 #[cfg(windows)]
 mod amd;
@@ -52,6 +54,8 @@ mod heat;
 mod helper;
 mod log;
 mod more;
+#[cfg(windows)]
+mod news;
 #[cfg(windows)]
 mod limits;
 #[cfg(windows)]
@@ -98,6 +102,8 @@ mod viewer;
 mod wake;
 #[cfg(unix)]
 mod json;
+#[cfg(windows)]
+mod kept;
 #[cfg(unix)]
 mod linux;
 

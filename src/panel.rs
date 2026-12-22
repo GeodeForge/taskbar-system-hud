@@ -98,10 +98,12 @@ fn want(r: &Readings, modules: Modules) -> Want {
 const MOST_ROWS: usize = 8;
 static SHOWN_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MOST_ROWS);
 const ROWS_NAME: PCWSTR = w!("PanelRows");
+/// Where the panel was last put by hand: its right edge, the edge nearer the taskbar, and whether that is the bottom.
+const PANEL_AT: PCWSTR = w!("PanelAt");
 /// How many computers there are, for the edge that resizes, which cannot ask.
 static ALL_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-/// Where the panel was put by hand, while it is open or kept open: its right edge, and the edge it grows away
-/// from, its bottom when it sits low on the screen.
+/// Where the panel was last put by hand: its right edge, and the edge it grows away from, its bottom when it sits
+/// low on the screen.
 static SPOT: std::sync::Mutex<Option<(i32, i32, bool)>> = std::sync::Mutex::new(None);
 
 fn shown_rows() -> usize {
@@ -197,6 +199,12 @@ impl Panel {
         if let Some(rows) = crate::read_number(crate::OWN_KEY, ROWS_NAME).filter(|r| (1..=64).contains(r)) {
             SHOWN_ROWS.store(rows as usize, Ordering::SeqCst);
         }
+        if let Some(v) = crate::kept::read(PANEL_AT, 3) {
+            let low = v[2] != 0;
+            if crate::kept::on_a_screen(v[0] - 1, if low { v[1] - 1 } else { v[1] }) {
+                *SPOT.lock().unwrap() = Some((v[0], v[1], low));
+            }
+        }
         Some(Panel { hwnd, painter: None, seq: 0 })
     }
 
@@ -213,10 +221,8 @@ impl Panel {
         if icon_click && !opens_on_icon_click(LEFT_AT.lock().unwrap().map(|at| at.elapsed())) {
             return;
         }
-        // A place chosen by hand holds while the panel is kept open; otherwise it opens by the icon or the meters.
-        if !PINNED.load(Ordering::SeqCst) {
-            *SPOT.lock().unwrap() = None;
-        }
+        // A place chosen by hand holds, after a restart or an update too; until there is one, it opens by the icon or
+        // the meters.
         self.place(r, near);
         self.draw(r, true);
         let _ = ShowWindow(self.hwnd, SW_SHOW);
@@ -568,7 +574,9 @@ pub extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut rect = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rect);
                 let low = low_on_screen(&rect);
-                *SPOT.lock().unwrap() = Some((rect.right, if low { rect.bottom } else { rect.top }, low));
+                let edge = if low { rect.bottom } else { rect.top };
+                *SPOT.lock().unwrap() = Some((rect.right, edge, low));
+                crate::kept::save(PANEL_AT, &[rect.right, edge, low as i32]);
                 let _ = crate::save_number(ROWS_NAME, shown_rows() as u32);
                 CHANGED.store(true, Ordering::SeqCst);
                 LRESULT(0)
@@ -682,7 +690,7 @@ impl Tray {
 
     /// A notice from the icon by the clock, without a sound; Windows holds it back while do-not-disturb is on. A click
     /// on it opens the panel. False when it could not be shown, so that it waits (review034 F8).
-    pub unsafe fn notify(&mut self, text: &str) -> bool {
+    pub unsafe fn notify(&mut self, text: &str, warning: bool) -> bool {
         if !self.added {
             return false;
         }
@@ -690,7 +698,7 @@ impl Tray {
         data.uFlags = NIF_INFO;
         put(&mut data.szInfoTitle, "Taskbar System HUD");
         put(&mut data.szInfo, text);
-        data.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+        data.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO } | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
         Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
     }
 

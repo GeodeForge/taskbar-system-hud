@@ -16,15 +16,22 @@ enum Kind {
     Count,
 }
 
-/// What is summed: its name, its column, the column of its highest values, and how it is written.
-const MEASURES: [(&str, usize, usize, Kind); 7] = [
-    ("CPU", CPU, CPU_MOST, Kind::Percent),
-    ("RAM", RAM, RAM, Kind::Percent),
-    ("GPU", GPU, GPU_MOST, Kind::Percent),
-    (texts!("GPU memory"), GPU_MEMORY, GPU_MEMORY, Kind::Percent),
-    (texts!("CPU temperature"), CPU_HEAT, CPU_HEAT, Kind::Heat),
-    (texts!("GPU temperature"), GPU_HEAT, GPU_HEAT, Kind::Heat),
-    (texts!("Processes"), PROCESSES, PROCESSES, Kind::Count),
+/// The log window's graphs (chart::METERS), as bits of its `shown`: a total is listed only while its graph is shown.
+const CPU_GRAPH: u8 = 1;
+const RAM_GRAPH: u8 = 2;
+const GPU_GRAPH: u8 = 4;
+const NET_GRAPH: u8 = 8;
+const HEAT_GRAPH: u8 = 16;
+
+/// What is summed: its name, its column, the column of its highest values, how it is written, and its graph.
+const MEASURES: [(&str, usize, usize, Kind, u8); 7] = [
+    ("CPU", CPU, CPU_MOST, Kind::Percent, CPU_GRAPH),
+    ("RAM", RAM, RAM, Kind::Percent, RAM_GRAPH),
+    ("GPU", GPU, GPU_MOST, Kind::Percent, GPU_GRAPH),
+    (texts!("GPU memory"), GPU_MEMORY, GPU_MEMORY, Kind::Percent, GPU_GRAPH),
+    (texts!("CPU temperature"), CPU_HEAT, CPU_HEAT, Kind::Heat, HEAT_GRAPH),
+    (texts!("GPU temperature"), GPU_HEAT, GPU_HEAT, Kind::Heat, HEAT_GRAPH),
+    (texts!("Processes"), PROCESSES, PROCESSES, Kind::Count, CPU_GRAPH),
 ];
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -68,11 +75,11 @@ fn decode(kind: Kind, v: u8) -> f64 {
 }
 
 /// The totals of the computers ticked, in lines. With one, as they have always been; with several, the length picked
-/// first, then each computer's lines, each line beginning with the computer's name.
-pub fn summary(shelf: &Shelf, spans: &[Span], close: bool, unit: Unit) -> Vec<String> {
+/// first, then each computer's lines, each line beginning with the computer's name. Only the graphs in `shown` get lines.
+pub fn summary(shelf: &Shelf, spans: &[Span], close: bool, unit: Unit, shown: u8) -> Vec<String> {
     let views = &shelf.views[..];
     if let [one] = views {
-        return totals(one, spans, close).lines(unit);
+        return totals(one, spans, close).lines(unit, shown);
     }
     let joined = join(spans.to_vec());
     let picked = long(joined.iter().map(|s| s.long()).sum::<f64>() as i64);
@@ -90,7 +97,7 @@ pub fn summary(shelf: &Shelf, spans: &[Span], close: bool, unit: Unit) -> Vec<St
             continue;
         }
         lines.push(of(&fill("Readings cover {0}.", &[&long(t.covered)])));
-        lines.extend(t.measures(unit).iter().map(|l| of(l)));
+        lines.extend(t.measures(unit, shown).iter().map(|l| of(l)));
     }
     lines
 }
@@ -121,7 +128,7 @@ impl Totals {
     fn add(&mut self, row: &Own, rows: f64, filled: Option<&[u8; OWN_COLUMNS]>) {
         self.covered += rows as i64 * STEP;
         let had = |column: usize| filled.map_or(rows, |f| f[column] as f64);
-        for (sum, (_, column, most, kind)) in self.sums.iter_mut().zip(MEASURES) {
+        for (sum, (_, column, most, kind, _)) in self.sums.iter_mut().zip(MEASURES) {
             if row[column] == NONE {
                 continue;
             }
@@ -139,7 +146,7 @@ impl Totals {
     }
 
     /// The summary in lines, in the window's language.
-    pub fn lines(&self, unit: Unit) -> Vec<String> {
+    pub fn lines(&self, unit: Unit, shown: u8) -> Vec<String> {
         let unit = if unit == Unit::Off { Unit::Celsius } else { unit };
         let mut lines = vec![if self.stretches > 1 {
             fill("{0} stretches, {1} in all. Readings cover {2}.", &[&self.stretches, &long(self.picked as i64), &long(self.covered)])
@@ -150,16 +157,16 @@ impl Totals {
             lines.push(tr("There are no readings in what you picked.").into());
             return lines;
         }
-        lines.extend(self.measures(unit));
+        lines.extend(self.measures(unit, shown));
         lines
     }
 
-    /// Each measure's average and highest, and the amounts downloaded and uploaded.
-    fn measures(&self, unit: Unit) -> Vec<String> {
+    /// Each shown measure's average and highest, and with Net the amounts downloaded and uploaded.
+    fn measures(&self, unit: Unit, shown: u8) -> Vec<String> {
         let unit = if unit == Unit::Off { Unit::Celsius } else { unit };
         let mut lines = Vec::new();
-        for (sum, (name, _, _, kind)) in self.sums.iter().zip(MEASURES) {
-            if sum.rows == 0.0 {
+        for (sum, (name, _, _, kind, graph)) in self.sums.iter().zip(MEASURES) {
+            if sum.rows == 0.0 || shown & graph == 0 {
                 continue;
             }
             let write = |v: f64| match kind {
@@ -169,7 +176,7 @@ impl Totals {
             };
             lines.push(fill("{0}: average {1}, highest {2}", &[&tr(name), &write(sum.total / sum.rows), &write(sum.most)]));
         }
-        if self.down > 0.0 || self.up > 0.0 {
+        if shown & NET_GRAPH != 0 && (self.down > 0.0 || self.up > 0.0) {
             lines.push(fill("Downloaded about {0}, uploaded about {1}", &[&amount(self.down), &amount(self.up)]));
         }
         lines
@@ -203,6 +210,8 @@ fn long(seconds: i64) -> String {
 mod tests {
     use super::*;
     use crate::shelf::Sheet;
+
+    const ALL: u8 = 31;
     use std::sync::Arc;
 
     #[test]
@@ -235,9 +244,14 @@ mod tests {
         // Twelve rows of ten seconds at about 1 MB/s.
         assert!((t.down / 120e6 - 1.0).abs() < 0.05, "{}", t.down);
         assert!((t.sums[6].total / t.sums[6].rows - 300.0).abs() < 6.0);
-        assert!(t.lines(Unit::Celsius).len() >= 4);
+        assert!(t.lines(Unit::Celsius, ALL).len() >= 4);
+        // Only the graphs that are shown get their totals.
+        let net = t.lines(Unit::Celsius, NET_GRAPH);
+        assert!(net.len() == 2 && net[1].starts_with("Downloaded about"), "{net:?}");
+        let cpu_only = t.lines(Unit::Celsius, CPU_GRAPH);
+        assert!(cpu_only[1..].iter().all(|l| l.starts_with("CPU:") || l.starts_with("Processes:")) && cpu_only.len() == 3, "{cpu_only:?}");
         let none = totals(&shelf, &[Span { from: start + 5000.0, to: start + 6000.0 }], true);
-        assert_eq!((none.covered, none.lines(Unit::Celsius).len()), (0, 2));
+        assert_eq!((none.covered, none.lines(Unit::Celsius, ALL).len()), (0, 2));
     }
 
     /// Hours and minutes inside a sentence leave no doubled full stop, in German as elsewhere.
@@ -325,18 +339,18 @@ mod tests {
             shelf.views.push(view);
         }
         let start = (day * DAY_SECONDS) as f64;
-        let lines = summary(&shelf, &[Span { from: start, to: start + 60.0 }], true, Unit::Celsius);
+        let lines = summary(&shelf, &[Span { from: start, to: start + 60.0 }], true, Unit::Celsius, ALL);
         println!("{lines:#?}");
         assert_eq!(lines[0], "Picked: 1 min.");
         assert!(lines.contains(&"This computer · Readings cover 1 min.".to_string()));
         assert!(lines.contains(&"This computer · CPU: average 20%, highest 20%".to_string()));
         assert!(lines.contains(&"nas · CPU: average 60%, highest 60%".to_string()));
         assert!(lines.contains(&"pi · There are no readings in what you picked.".to_string()));
-        let two = summary(&shelf, &[Span { from: start, to: start + 20.0 }, Span { from: start + 30.0, to: start + 50.0 }], true, Unit::Celsius);
+        let two = summary(&shelf, &[Span { from: start, to: start + 20.0 }, Span { from: start + 30.0, to: start + 50.0 }], true, Unit::Celsius, ALL);
         assert_eq!(two[0], "2 stretches, 0 min in all.");
         // One computer alone reads as before.
         shelf.views.truncate(1);
-        let one = summary(&shelf, &[Span { from: start, to: start + 60.0 }], true, Unit::Celsius);
+        let one = summary(&shelf, &[Span { from: start, to: start + 60.0 }], true, Unit::Celsius, ALL);
         assert_eq!(one[0], "Picked: 1 min. Readings cover 1 min.");
     }
 

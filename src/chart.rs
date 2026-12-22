@@ -401,7 +401,7 @@ impl Chart {
         let summary = if scene.picked.is_empty() {
             Vec::new()
         } else {
-            crate::summary::summary(scene.shelf, scene.picked, near(span, right - left), scene.unit)
+            crate::summary::summary(scene.shelf, scene.picked, near(span, right - left), scene.unit, scene.shown)
         };
         // The first line, in bold, has a row of its own across the width, and wraps if it must; the others go in up
         // to three columns. The graphs keep room enough to be read: lines that do not fit are left to the

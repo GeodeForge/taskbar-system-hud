@@ -48,13 +48,18 @@ fn version() -> Vec<u8> {
     // Signature, layout version, file version, product version, flags mask, flags, Windows NT, a program, no kind, no date.
     let fixed = [0xFEEF04BD, 0x10000, number[0], number[1], number[0], number[1], 0x3F, 0, 0x40004, 1, 0, 0, 0];
     let fixed: Vec<u8> = fixed.iter().flat_map(|n: &u32| n.to_le_bytes()).collect();
+    // Windows shows the description when it asks for approval.
+    let (title, file) = match std::env::var_os("CARGO_FEATURE_TEMPERATURE") {
+        Some(_) => ("Taskbar System HUD temperature", "taskbar-system-hud-temperature.exe"),
+        None => ("Taskbar System HUD", "taskbar-system-hud.exe"),
+    };
     let names = [
         ("CompanyName", "GeodeForge"),
-        ("FileDescription", "Taskbar System HUD"),
+        ("FileDescription", title),
         ("FileVersion", &text),
         ("InternalName", "taskbar-system-hud"),
         ("LegalCopyright", "Copyright (c) 2026 GeodeForge. MIT licence."),
-        ("OriginalFilename", "taskbar-system-hud.exe"),
+        ("OriginalFilename", file),
         ("ProductName", "Taskbar System HUD"),
         ("ProductVersion", &text),
     ];

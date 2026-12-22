@@ -481,6 +481,18 @@ pub fn tell(lines: Vec<String>) {
     }
 }
 
+/// Whether no alert waits and none went out in the last ten seconds, so that another notice may take the place.
+#[cfg(windows)]
+pub fn quiet(now: Instant) -> bool {
+    let waiting = WAITING.lock().unwrap();
+    is_quiet(!waiting.0.is_empty(), waiting.1, now)
+}
+
+#[cfg(windows)]
+fn is_quiet(waiting: bool, last: Option<Instant>, now: Instant) -> bool {
+    !waiting && last.is_none_or(|last| now.duration_since(last) >= NEXT_AFTER)
+}
+
 /// The notices to show now, in one, since Windows shows one notice at a time: as many lines as fit in its room, the
 /// rest in the next one ten seconds later, so none is cut off (review034 F5).
 #[cfg(windows)]
@@ -521,6 +533,18 @@ pub fn give_back(text: &str) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    /// Review 110 F1: a note about a new version waits while an alert waits or is on show.
+    #[cfg(windows)]
+    #[test]
+    fn a_note_never_takes_an_alerts_place() {
+        let now = Instant::now();
+        assert!(is_quiet(false, None, now));
+        assert!(!is_quiet(true, None, now), "an alert waits");
+        assert!(!is_quiet(false, Some(now), now + Duration::from_millis(30)), "an alert just went out");
+        assert!(!is_quiet(false, Some(now), now + NEXT_AFTER - Duration::from_millis(1)));
+        assert!(is_quiet(false, Some(now), now + NEXT_AFTER));
+    }
     use crate::drives::Drive;
 
     /// A cause as `causes` would give it.

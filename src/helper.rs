@@ -19,14 +19,20 @@ use windows::Win32::System::Wmi::*;
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramFiles, ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, SW_SHOWNORMAL,
+};
 
 const ADD: &str = "--add-cpu-temperature";
 const REMOVE: &str = "--remove-cpu-temperature";
+/// Asked of the installed program by its own installer, on a computer whose Intel service can give the reading.
+pub const OFFER: &str = "--offer-cpu-temperature";
 const SERVE: &str = "--cpu-temperature-service";
 const SERVICE: PCWSTR = w!("TaskbarSystemHudTemperature");
 const SERVICE_TITLE: PCWSTR = w!("Taskbar System HUD temperature");
 const INTEL_SERVICES: [PCWSTR; 2] = [w!("esifsvc"), w!("ipfsvc")];
+const OFFERED: PCWSTR = w!("TemperatureOffered");
 const FOLDER: &str = "Taskbar System HUD";
 const FILE: &str = "taskbar-system-hud-helper.exe";
 const LIVE_KEY: PCWSTR = w!("SOFTWARE\\Taskbar System HUD");
@@ -42,6 +48,29 @@ const SHARED: &str = texts!("Other people who use this computer could change the
     so nothing was changed. This option needs a place that only you can change.\n\n\
     Right-click the meters and choose \"Install and start with Windows\". Then try again.");
 
+const OFFER_IT: &str = texts!("Show the processor temperature as well?\n\n\
+    Yes: a small Windows service is added to this computer. It takes the temperature from Intel's own service and passes \
+    it to the meters. Windows will ask for your approval once. If Intel's service gives no temperature here, nothing is \
+    added.\n\n\
+    No: nothing is added. While the meters show no processor temperature, you can add it later: right-click the meters \
+    and open \"Temperature\".");
+
+// The service's own small program, for people whose meters come from the Store.
+const ADD_IT: &str = texts!("Add the CPU temperature service?\n\n\
+    Yes: a small Windows service is added to this computer. It takes the processor temperature from Intel's own service \
+    and passes it to the meters, and it starts with Windows. Windows will ask for your approval.\n\n\
+    No: nothing is added.");
+const REMOVE_IT: &str = texts!("The CPU temperature service is already on this computer. Do you want to remove it?\n\n\
+    Yes: it is removed. Windows will ask for your approval.\n\n\
+    No: it stays as it is.");
+const IS_ADDED: &str = texts!("The CPU temperature service is added. The meters show the temperature after a few seconds.\n\n\
+    To remove the service, open this file again.");
+const IS_REMOVED: &str = texts!("The CPU temperature service is removed.");
+const NOT_INTEL: &str = texts!("This computer does not have Intel's Dynamic Tuning service, which the temperature comes from, \
+    so nothing was added.");
+const SHARED_FILE: &str = texts!("Other people who use this computer could change this file where it is now, \
+    so nothing was changed. Move it to a folder of your own, such as Downloads, and open it again.");
+
 static STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 pub fn run_if_asked() -> bool {
@@ -56,6 +85,7 @@ pub fn run_if_asked() -> bool {
                 say(tr("The CPU temperature service could not be removed. Restart Windows and try again."));
             }
         }
+        Some(OFFER) => offer(),
         Some(SERVE) => serve(),
         _ => return false,
     }
@@ -63,8 +93,43 @@ pub fn run_if_asked() -> bool {
 }
 
 fn say(text: &str) {
-    unsafe {
-        MessageBoxW(None, &HSTRING::from(text), w!("Taskbar System HUD"), MB_ICONWARNING);
+    show(text, MB_ICONWARNING);
+}
+
+fn show(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Taskbar System HUD"), style | MB_SETFOREGROUND) }
+}
+
+/// Whether the installer has something to offer. A person is asked once, and keeps the menu for a change of mind. Nobody
+/// is asked to approve a service while MSI Afterburner already gives the reading.
+pub fn worth_offering() -> bool {
+    offered() && !added() && crate::read_number(crate::OWN_KEY, OFFERED) != Some(1) && crate::afterburner::read().is_none()
+}
+
+fn offer() {
+    if !worth_offering() {
+        return;
+    }
+    let answer = show(tr(OFFER_IT), MB_YESNO | MB_ICONQUESTION);
+    crate::save_number(OFFERED, 1);
+    if answer == IDYES {
+        approved(true, false);
+    }
+}
+
+/// What the service's own small program does when a person opens it.
+pub fn alone() {
+    let there = added();
+    if !there && !offered() {
+        return say(tr(NOT_INTEL));
+    }
+    if show(tr(if there { REMOVE_IT } else { ADD_IT }), MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+    }
+    approved(!there, true);
+    // Anything that went wrong has been said by then, and a refused approval needs no words.
+    if added() != there {
+        show(tr(if there { IS_REMOVED } else { IS_ADDED }), MB_ICONINFORMATION);
     }
 }
 
@@ -109,7 +174,7 @@ fn approved(add: bool, wait: bool) {
     // Held until Windows has started the approved copy, and started by the place it really has, not by the
     // name it was opened under: that is the file and the folders that were checked.
     let Some(held) = Image::hold() else { return say(tr(MOVED)) };
-    let Some(path) = held.path().filter(|_| held.is_private()) else { return say(tr(SHARED)) };
+    let Some(path) = held.path().filter(|_| held.is_private()) else { return say(tr(if cfg!(feature = "temperature") { SHARED_FILE } else { SHARED })) };
     let path = HSTRING::from(path.as_os_str());
     let what = HSTRING::from(if add { ADD } else { REMOVE });
     let mut start = SHELLEXECUTEINFOW {
@@ -528,6 +593,6 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
         println!("intel {:?}", Intel::open().map(|mut i| i.read()));
-        println!("helper offered {} added {} reading {:?}", offered(), added(), read());
+        println!("helper offered {} added {} reading {:?} worth offering {}", offered(), added(), read(), worth_offering());
     }
 }
