@@ -47,9 +47,13 @@ pub fn write(day: i64) -> String {
 
 /// Reads only what `write` writes.
 pub fn read(text: &str) -> Option<i64> {
+    // The length first: it keeps the numbers small enough to reckon with.
+    if text.len() != 10 {
+        return None;
+    }
     let mut parts = text.split('-').map(|p| p.parse::<i64>().ok());
     let day = to_days(parts.next()??, parts.next()??, parts.next()??);
-    (text.len() == 10 && write(day) == text).then_some(day)
+    (write(day) == text).then_some(day)
 }
 
 #[cfg(test)]
@@ -80,7 +84,7 @@ mod tests {
     #[test]
     fn only_a_whole_date_is_read() {
         assert!(read("2026-12-18").is_some());
-        for wrong in ["2026-13-01", "2026-02-30", "2026-2-03", "x026-12-18", "2026-12-18x", "", "2026-12"] {
+        for wrong in ["2026-13-01", "2026-02-30", "2026-2-03", "x026-12-18", "2026-12-18x", "", "2026-12", "9223372036854775807-1-1", "1-1-999999", "999999-1-1"] {
             assert_eq!(read(wrong), None, "{wrong}");
         }
     }

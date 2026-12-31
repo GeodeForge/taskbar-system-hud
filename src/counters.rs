@@ -49,7 +49,7 @@ impl Counters {
             in_use(own as u64, borrowed as u64, capacity.map(|c| (c.own, c.borrowed)))
         });
         let heat = crate::heat::graphics();
-        Some(Graphics { load, memory, celsius: heat.map(|h| h.0), limit: heat.and_then(|h| h.1), built_in })
+        Some(Graphics { load, memory, celsius: heat.map(|h| h.0), limit: heat.and_then(|h| h.1), built_in, watts: None })
     }
 
     /// The chip with the most memory in use, which is the one that the meter measures.

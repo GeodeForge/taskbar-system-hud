@@ -1,7 +1,15 @@
-# Reporting a security problem
+# Report a security problem
 
-If you find a security problem in Taskbar System HUD, please report it privately rather than in public. Open the Security tab of this repository and choose Report a vulnerability; only you and the people who look after Taskbar System HUD can see the report.
+Have you found a security problem in Taskbar System HUD? Please report it privately:
 
-Please do not post a security problem in the GeodeForge forum or in an issue, because everything there is public. Questions, ideas and faults that put no one at risk are welcome in the forum: https://github.com/GeodeForge/geodeforge/discussions
+1. Open the Security tab of this repository.
+2. Choose Report a vulnerability.
+3. Describe the problem.
 
-If you cannot use GitHub, write to hello@geodeforge.com.
+Only you and the people who look after Taskbar System HUD can see the report.
+
+If you cannot use GitHub, write to hud@geodeforge.com.
+
+**Do not post a security problem in the GeodeForge forum or in an issue.** Everything there is public.
+
+Questions, ideas and faults that put no one at risk are welcome in the forum: https://github.com/GeodeForge/geodeforge/discussions

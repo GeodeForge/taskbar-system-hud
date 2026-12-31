@@ -93,9 +93,6 @@ unsafe fn blend(dc: HDC, x: i32, y: i32, p: &Picture) {
     let _ = DeleteObject(bitmap.into());
 }
 
-/// Draws the band centred across the top of a window's client area. A window too narrow for all of it shows the
-/// wordmark and the cluster, and one narrower still the cluster alone. `beside` is the room at the right end that
-/// Contact us takes; as much is kept free at the left, so that the band stays in the middle.
 /// The band's three pictures at their full height, and the gaps between them, at a scale: the width they take.
 fn full_width(px: impl Fn(i32) -> i32) -> i32 {
     let dark = [WORDMARK_LIGHT, CLUSTER, STRAP_LIGHT];
@@ -139,6 +136,8 @@ pub fn link_top(under: bool) -> i32 {
     if under { HEIGHT + 2 } else { LEVEL - LINK / 2 }
 }
 
+/// Draws the band centred across the top of a window's client area, as `fit` has it. `beside` is the room at the right end that
+/// Contact us takes; as much is kept free at the left, so that the band stays in the middle.
 pub unsafe fn paint(dc: HDC, area: &RECT, look: &Look, beside: i32) {
     let dark = look.palette.dark;
     let fit = fit(|v| look.px(v), area.right - area.left, beside);

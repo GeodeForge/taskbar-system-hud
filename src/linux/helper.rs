@@ -1,6 +1,6 @@
-//! The optional helper: a second small service that runs as the administrator and does only two things, both of them
-//! the person's choice when it is added. It asks each disk how healthy it is, through smartctl, and it asks Docker or
-//! Podman which containers are not running. Either needs rights that the main program, which answers on the network,
+//! The optional helper: a second small service that runs as the administrator and does only three things, each of them
+//! the person's choice when it is added. It asks each disk how healthy it is, through smartctl, it asks Docker or
+//! Podman which containers are not running, and it reads the processor's energy counters. All need rights that the main program, which answers on the network,
 //! should not have, so the two are kept apart: the helper has no network, takes no requests, and writes what it finds
 //! to one small file that the main program reads.
 //!
@@ -9,14 +9,14 @@
 
 use super::tool;
 use crate::drives::{tidy, Disk, Health};
-use crate::more::{Container, Standing};
+use crate::more::{Container, Standing, Wear};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Adds, changes or removes the helper: --helper disks,containers or --helper none.
+/// Adds, changes or removes the helper: --helper disks,containers,power or --helper none.
 pub const CHOOSE: &str = "--helper";
 /// What the helper's own service runs.
 pub const RUN: &str = "--helper-run";
@@ -26,6 +26,8 @@ const FOLDER: &str = "/run/taskbar-system-hud-helper";
 const FOUND: &str = "/run/taskbar-system-hud-helper/found.json";
 /// Findings older than this are not shown, so that a helper that has stopped is not taken for healthy disks.
 const STALE: i64 = 600;
+/// What the processor drew is an average over one round, so it is old much sooner.
+const POWER_STALE: i64 = 95;
 const ROUND: Duration = Duration::from_secs(30);
 /// The disks are asked every half hour.
 const DISK_ROUNDS: u32 = 60;
@@ -34,10 +36,12 @@ const DISK_ROUNDS: u32 = 60;
 pub struct Parts {
     pub disks: bool,
     pub containers: bool,
+    /// What the processor draws, from its energy counters.
+    pub power: bool,
 }
 
 impl Parts {
-    /// Reads "disks", "containers" or both, with a comma or a space between; "none" is neither.
+    /// Reads "disks", "containers", "power" or several, with a comma or a space between; "none" is none of them.
     pub fn read<'a>(words: impl Iterator<Item = &'a str>) -> Option<Parts> {
         let mut parts = Parts::default();
         let mut any = false;
@@ -45,6 +49,7 @@ impl Parts {
             match word {
                 "disks" => parts.disks = true,
                 "containers" => parts.containers = true,
+                "power" => parts.power = true,
                 "none" => {}
                 _ => return None,
             }
@@ -54,7 +59,7 @@ impl Parts {
     }
 
     fn words(self) -> String {
-        let each = [(self.disks, "disks"), (self.containers, "containers")];
+        let each = [(self.disks, "disks"), (self.containers, "containers"), (self.power, "power")];
         each.iter().filter(|e| e.0).map(|e| e.1).collect::<Vec<_>>().join(" ")
     }
 }
@@ -64,13 +69,13 @@ impl Parts {
 /// only those that asking a disk needs.
 pub fn unit_text(parts: Parts) -> String {
     let rights = if parts.disks { "CAP_SYS_RAWIO CAP_SYS_ADMIN" } else { "" };
-    // In systemd 249 (Ubuntu 22.04) ProtectClock closes every device but the clock, the disks too (review040l F2). The
+    // In systemd 249 (Ubuntu 22.04) ProtectClock closes every device but the clock, the disks too. The
     // rights above do not include setting the clock.
     let devices = if parts.disks { "PrivateDevices=no" } else { "PrivateDevices=yes\nProtectClock=yes" };
     format!(
         "\
 [Unit]
-Description=Taskbar System HUD helper (disk health and containers)
+Description=Taskbar System HUD helper (disk health, containers and power)
 After=local-fs.target
 
 [Service]
@@ -114,13 +119,39 @@ pub struct Found {
     pub containers: Vec<Container>,
     /// What it was added for and cannot see.
     pub blind: Vec<String>,
+    /// How much of its rated life each disk says is used, for those that say it for certain.
+    pub wear: Vec<Wear>,
+    /// What the processor drew, in watts, since the round before.
+    pub power: Option<f64>,
+    /// How many of the disks that spin sleep now.
+    pub asleep: usize,
 }
 
-/// What the helper last found, if it is there and running.
-/// The helper was added and should have written by now, and its findings are missing or old: it has stopped, or hangs.
+/// What the processor draws and how many disks sleep, by the helper's last round.
+pub fn power() -> (Option<f64>, usize) {
+    power_in(&std::fs::read_to_string(FOUND).unwrap_or_default(), crate::dates::now())
+}
+
+fn power_in(text: &str, now: i64) -> (Option<f64>, usize) {
+    let v: Value = serde_json::from_str(text).unwrap_or_default();
+    if !v["at"].as_i64().is_some_and(|at| (now - at).abs() <= POWER_STALE) {
+        return (None, 0);
+    }
+    (v["power"].as_f64(), v["asleep"].as_u64().unwrap_or(0) as usize)
+}
+
+/// The helper was added and should have written by now, and its findings are missing or old: it has stopped, or hangs. Just
+/// after a sleep they are old too, until its next round, so it counts only once it has been so for a while awake.
 pub fn fell_silent() -> bool {
+    static SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     let added = std::fs::metadata(UNIT).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
-    silent(added, super::upkeep::uptime(), found().is_some())
+    let mut since = SINCE.lock().unwrap();
+    if !silent(added, super::upkeep::uptime(), found().is_some()) {
+        *since = None;
+        return false;
+    }
+    // This clock stands still in a sleep.
+    since.get_or_insert_with(Instant::now).elapsed() > ROUND + ROUND / 2
 }
 
 /// Not in its first minutes, after it was added or the computer started, since the first look at the disks takes a while.
@@ -129,6 +160,7 @@ fn silent(added: Option<Duration>, up: Option<u64>, writes: bool) -> bool {
     !writes && added.is_some_and(|a| a.as_secs() > long) && up.is_some_and(|u| u > long)
 }
 
+/// What the helper last found, if it is there and running.
 pub fn found() -> Option<Found> {
     read_found(&std::fs::read_to_string(FOUND).ok()?, crate::dates::now())
 }
@@ -141,19 +173,23 @@ fn read_found(text: &str, now: i64) -> Option<Found> {
     let each = |name: &str| v[name].as_array().cloned().unwrap_or_default();
     let name = |o: &Value| o["name"].as_str().map(tidy).filter(|n| !n.is_empty());
     Some(Found {
-        disks: each("disks").iter().filter_map(|o| Some(Disk { name: name(o)?, health: Health::from_word(o["health"].as_str()?)? })).collect(),
+        disks: each("disks").iter().filter_map(|o| Some(Disk { name: name(o)?, health: Health::from_word(o["health"].as_str()?)?, tag: 0 })).collect(),
         containers: each("containers")
             .iter()
             .filter_map(|o| Some(Container { name: name(o)?, standing: Standing::from_word(o["state"].as_str()?)? }))
             .collect(),
         blind: each("blind").iter().filter_map(|b| b.as_str()).map(tidy).filter(|b| ["disks", "containers"].contains(&b.as_str()) || b.starts_with("disk ")).collect(),
+        wear: each("wear").iter().filter_map(|o| Some(Wear { name: name(o)?, tag: u16::try_from(o["tag"].as_u64()?).ok()?, used: u8::try_from(o["used"].as_u64()?).ok()? })).collect(),
+        power: v["power"].as_f64(),
+        asleep: v["asleep"].as_u64().unwrap_or(0) as usize,
     })
 }
 
 fn write_found(f: &Found, now: i64) -> std::io::Result<()> {
     let disks: Vec<Value> = f.disks.iter().map(|d| json!({"name": d.name, "health": d.health.word()})).collect();
+    let wear: Vec<Value> = f.wear.iter().map(|w| json!({"name": w.name, "tag": w.tag, "used": w.used})).collect();
     let containers: Vec<Value> = f.containers.iter().map(|c| json!({"name": c.name, "state": c.standing.word()})).collect();
-    let text = json!({"at": now, "disks": disks, "containers": containers, "blind": f.blind}).to_string();
+    let text = json!({"at": now, "disks": disks, "wear": wear, "containers": containers, "blind": f.blind, "power": f.power, "asleep": f.asleep}).to_string();
     let part = format!("{FOUND}.part");
     std::fs::File::create(&part)?.write_all(text.as_bytes())?;
     std::fs::rename(&part, FOUND)
@@ -162,15 +198,19 @@ fn write_found(f: &Found, now: i64) -> std::io::Result<()> {
 /// The helper itself, as its service runs it.
 pub fn run(words: &[String]) -> i32 {
     let Some(parts) = Parts::read(words.iter().map(String::as_str)).filter(|p| *p != Parts::default()) else {
-        eprintln!("{RUN} is for the helper's own service. To add the helper: sudo taskbar-system-hud {CHOOSE} disks,containers");
+        eprintln!("Only the helper's own service uses {RUN}. To add the helper, use: sudo {} {CHOOSE} disks,containers", super::PROGRAM);
         return 2;
     };
     if !Path::new(FOLDER).is_dir() {
-        eprintln!("{FOLDER} is not there; the helper is started by its service.");
+        eprintln!("The folder {FOLDER} is not there. The helper cannot be started by hand, because its service makes that folder.");
         return 1;
     }
     if parts.disks && tool::find("smartctl").is_none() {
-        eprintln!("smartctl is not installed, so the health of the disks cannot be read. It is in the package smartmontools.");
+        eprintln!("The health of the disks cannot be read, because smartctl is not installed. Please install the package smartmontools.");
+    }
+    let mut energy = if parts.power { super::power::Energy::open(Path::new(super::power::COUNTERS)) } else { None };
+    if parts.power && energy.is_none() {
+        eprintln!("The power that the processor uses cannot be read, because this computer's processor has no energy counters.");
     }
     let mut disks = Disks::default();
     let mut said = Vec::new();
@@ -188,14 +228,15 @@ pub fn run(words: &[String]) -> i32 {
         }
         if blind != said {
             match blind.as_slice() {
-                [] => eprintln!("Everything asked for can be seen again."),
-                _ => eprintln!("Cannot see: {}. For containers, Docker's or Podman's socket has to be on.", blind.join(", ")),
+                [] => eprintln!("The helper can read everything again that it was added for."),
+                _ if containers.is_none() => eprintln!("The helper cannot read: {}. To read containers, it needs Docker or Podman to run, and its socket to be on.", blind.join(", ")),
+                _ => eprintln!("The helper cannot read the health of: {}.", blind.join(", ")),
             }
             said = blind.clone();
         }
-        let found = Found { disks: disks.found(), containers: containers.unwrap_or_default(), blind };
+        let found = Found { disks: disks.found(), containers: containers.unwrap_or_default(), blind, wear: disks.wear.iter().map(|w| w.1.clone()).collect(), power: energy.as_mut().and_then(|e| e.watts()), asleep: disks.at_rest(Path::new(BLOCKS)) };
         if let Err(why) = write_found(&found, crate::dates::now()) {
-            eprintln!("Could not write {FOUND}: {why}.");
+            eprintln!("The helper could not save its readings in {FOUND} ({why}).");
         }
         std::thread::sleep(ROUND);
     }
@@ -216,12 +257,17 @@ struct Known {
 struct Disks {
     known: Vec<Known>,
     asleep: bool,
-    /// The scan lists any disk at all.
-    listed: bool,
+    /// The devices that slept at the last look.
+    resting: Vec<String>,
+    /// The last scan was answered, if only with no disk at all.
+    scanned: bool,
     /// Disks that the system has and the scan leaves out, such as one in a USB box that smartctl does not know.
     left_out: Vec<String>,
     /// How much each disk has been read and written (/sys/block), to tell one that sleeps from one that only says so.
     moved: Vec<(String, u64)>,
+    /// The last word of each disk on how much of its rated life is used, by how it was asked: several behind one RAID card
+    /// have one name.
+    wear: Vec<(String, Wear)>,
 }
 
 #[derive(Clone)]
@@ -236,7 +282,9 @@ const BLOCKS: &str = "/sys/block";
 impl Disks {
     fn ask(&mut self) {
         let longest = Duration::from_secs(60);
-        let scan = tool::ask("smartctl", &["--scan", "-j"], "", longest).map(|(_, out)| devices_in(&out)).unwrap_or_default();
+        let Some(scan) = tool::ask("smartctl", &["--scan", "-j"], "", longest).and_then(|(code, out)| scan_in(code, &out)) else {
+            return self.not_scanned();
+        };
         let blocks = Path::new(BLOCKS);
         self.left_out = left_out(blocks, &scan);
         let ask = |device: &str, kind: &Option<String>, even_asleep: bool| {
@@ -250,39 +298,52 @@ impl Disks {
             tool::ask("smartctl", &args, "", longest).map(|(_, out)| out).unwrap_or_default()
         };
         let mut answers = Vec::new();
+        let key = |device: &str, kind: &Option<String>| format!("{device} {}", kind.as_deref().unwrap_or_default());
+        self.wear.retain(|w| scan.iter().any(|(device, kind)| key(device, kind) == w.0));
         for (device, kind) in scan.into_iter().take(crate::drives::MOST) {
-            let out = ask(&device, &kind, false);
+            let mut out = ask(&device, &kind, false);
             let mut answer = answer_in(&out, &device);
             let io = work_done(blocks, &device);
             let before = self.moved.iter().find(|m| m.0 == device).map(|m| m.1);
             // smartctl also says "SLEEP" of a disk that fails the question. One that was read or written since the last
-            // look does not sleep, so asking it wakes nothing (review040z 5).
+            // look does not sleep, so asking it wakes nothing.
             if matches!(answer, Answer::Asleep) && String::from_utf8_lossy(&out).contains("SLEEP mode") && before.is_some() && io.is_some() && before != io {
-                answer = match answer_in(&ask(&device, &kind, true), &device) {
+                out = ask(&device, &kind, true);
+                answer = match answer_in(&out, &device) {
                     Answer::Asleep => Answer::Nothing,
                     other => other,
                 };
+            }
+            let key = key(&device, &kind);
+            if let Answer::Verdict(d) = &answer {
+                self.worn(&key, &d.name, &out);
             }
             if let Some(io) = io {
                 self.moved.retain(|m| m.0 != device);
                 self.moved.push((device.clone(), io));
             }
             let built_in = built_in(blocks, &device);
-            answers.push((format!("{device} {}", kind.unwrap_or_default()), device, answer, built_in));
+            answers.push((key, device, answer, built_in));
         }
         self.take(answers);
     }
 
+    /// Keeps what a disk says of its wear, under its own tag.
+    fn worn(&mut self, key: &str, name: &str, out: &[u8]) {
+        self.wear.retain(|w| w.0 != key);
+        let v: Value = serde_json::from_slice(out).unwrap_or_default();
+        let tag = crate::drives::tag_of(v["serial_number"].as_str().unwrap_or(""), "");
+        self.wear.extend(used_in(out).map(|used| (key.to_string(), Wear { name: name.into(), tag, used })));
+    }
+
     /// Takes a round of answers: how each disk was asked, its device, what it said, and whether it is built in. A disk
     /// that gave a verdict before and gives none now, though it is there and awake, is a warning from the second time
-    /// on: a disk often ends that way (review040l F7). So is a built-in one that the system no longer has, until the
-    /// helper starts again (review040z 5); one on USB may simply be unplugged.
+    /// on: a disk often ends that way. So is a built-in one that the system no longer has, until the
+    /// helper starts again, also when it was the only one; one on USB may simply be unplugged.
     fn take(&mut self, answers: Vec<(String, String, Answer, bool)>) {
-        self.asleep = answers.iter().any(|a| matches!(a.2, Answer::Asleep));
-        self.listed = !answers.is_empty();
-        if !self.listed {
-            return;
-        }
+        self.resting = answers.iter().filter(|a| matches!(a.2, Answer::Asleep)).map(|a| a.1.clone()).collect();
+        self.asleep = !self.resting.is_empty();
+        self.scanned = true;
         let warned = |d: Disk| if d.health == Health::Good { Disk { health: Health::Warning, ..d } } else { d };
         let mut before = std::mem::take(&mut self.known);
         for (key, device, answer, built_in) in answers {
@@ -301,17 +362,32 @@ impl Disks {
         self.known.truncate(2 * crate::drives::MOST);
     }
 
+    /// A scan without an answer says nothing of any disk, and least of all that one is gone.
+    fn not_scanned(&mut self) {
+        (self.resting, self.asleep, self.scanned) = (Vec::new(), false, false);
+    }
+
+    /// How many of the disks that spin still sleep: those that did at the last look and were not read or written since. Asking them
+    /// is left to the next look.
+    fn at_rest(&self, blocks: &Path) -> usize {
+        let still = |d: &&String| {
+            let before = self.moved.iter().find(|m| m.0 == **d).map(|m| m.1);
+            before.is_some() && work_done(blocks, d) == before && super::power::spins(&blocks.join(d.trim_start_matches("/dev/")))
+        };
+        self.resting.iter().filter(still).count()
+    }
+
     fn found(&self) -> Vec<Disk> {
-        let mut all: Vec<Disk> = self.known.iter().filter(|_| self.listed).filter_map(|k| k.last.clone()).collect();
+        let mut all: Vec<Disk> = self.known.iter().filter(|_| self.scanned).filter_map(|k| k.last.clone()).collect();
         // The ones in trouble first, since only so many are shown.
         all.sort_by_key(|d| d.health == Health::Good);
         all
     }
 
     /// What cannot be seen: "disks" when none has said anything, and it is not because they sleep; else "disk sdb" for
-    /// each that never gave a verdict (review040z 4).
+    /// each that never gave a verdict.
     fn blind(&self) -> Vec<String> {
-        if !self.listed || (!self.asleep && self.known.iter().all(|k| k.last.is_none())) {
+        if !self.scanned || (!self.asleep && self.known.iter().all(|k| k.last.is_none())) {
             return vec!["disks".into()];
         }
         let silent = self.known.iter().filter(|k| k.last.is_none() && k.missed > 0).map(|k| k.device.trim_start_matches("/dev/").to_string());
@@ -370,9 +446,16 @@ fn answer_in(out: &[u8], device: &str) -> Answer {
     if said.iter().any(|m| m.contains("DEVICE IS IN ") && m.contains("MODE")) { Answer::Asleep } else { Answer::Nothing }
 }
 
+/// What a scan found, which can be no disk at all, or None if it failed. smartctl leaves the list out where it is empty,
+/// so only its own word that all went well tells the two apart.
+fn scan_in(code: i32, out: &[u8]) -> Option<Vec<(String, Option<String>)>> {
+    let v: Value = serde_json::from_slice(out).ok()?;
+    (code == 0 && v["smartctl"]["exit_status"].as_i64() == Some(0)).then(|| devices_in(out))
+}
+
 /// The disks that `smartctl --scan -j` lists: the device, and how to speak to it where the scan knows. It does not open
 /// the disks, and calls a SATA one "scsi"; told that, smartctl would no longer look for what is behind it and get no
-/// verdict. So that word is left out, and smartctl finds out for itself (review040l F1).
+/// verdict. So that word is left out, and smartctl finds out for itself.
 fn devices_in(out: &[u8]) -> Vec<(String, Option<String>)> {
     let Ok(v) = serde_json::from_slice::<Value>(out) else { return Vec::new() };
     let each = v["devices"].as_array().cloned().unwrap_or_default();
@@ -399,7 +482,34 @@ fn disk_in(out: &[u8], device: &str) -> Option<Disk> {
     };
     let short = device.trim_start_matches("/dev/");
     let model = v["model_name"].as_str().or(v["scsi_model_name"].as_str()).unwrap_or("").trim();
-    Some(Disk { name: tidy(&if model.is_empty() { short.to_string() } else { format!("{short} {model}") }), health })
+    // Its name holds the device, by which two of one model are told apart.
+    Some(Disk { name: tidy(&if model.is_empty() { short.to_string() } else { format!("{short} {model}") }), health, tag: 0 })
+}
+
+/// How much of its rated life a disk says is used, in percent. An NVMe disk has a figure for just that. A SATA one has it
+/// among its attributes, where each maker has its own, and some give the same name another meaning. So only those are
+/// taken of which it is certain, by the maker, and for models that smartctl knows. Their value counts down from 100: 202
+/// of Crucial and Micron, whose raw figure says the same from the other side, 177 of Samsung, and 233 of Intel, which
+/// writes that it "declines linearly from 100 to 1" up to the rated number of erase cycles. Not 231 and 169, where the
+/// value of Kingston's and Transcend's disks does not go with their life.
+fn used_in(out: &[u8]) -> Option<u8> {
+    let v: Value = serde_json::from_slice(out).ok()?;
+    if let Some(used) = v["nvme_smart_health_information_log"]["percentage_used"].as_u64() {
+        return Some(used.min(255) as u8);
+    }
+    if v["in_smartctl_database"].as_bool() != Some(true) {
+        return None;
+    }
+    let model = v["model_name"].as_str().unwrap_or("").to_uppercase();
+    let by = |makers: &[&str]| makers.iter().any(|m| model.starts_with(m));
+    let sure = |a: &&Value| match (a["id"].as_u64(), a["name"].as_str().unwrap_or("")) {
+        (Some(202), "Percent_Lifetime_Remain") => by(&["CT", "CRUCIAL", "MICRON", "MTFD"]) && a["value"].as_u64().zip(a["raw"]["value"].as_u64()).is_some_and(|(left, used)| left + used == 100),
+        (Some(177), "Wear_Leveling_Count") => by(&["SAMSUNG"]),
+        (Some(233), "Media_Wearout_Indicator") => by(&["INTEL"]),
+        _ => false,
+    };
+    let left = v["ata_smart_attributes"]["table"].as_array()?.iter().find(sure)?["value"].as_u64()?;
+    (1..=100).contains(&left).then(|| 100 - left as u8)
 }
 
 /// Docker's socket, or Podman's, which answers the same question.
@@ -419,10 +529,25 @@ fn ask_socket(socket: &str, path: &str) -> Option<Vec<u8>> {
     (first.split(' ').nth(1) == Some("200")).then(|| all.split_off(at + 4))
 }
 
-/// None when neither Docker nor Podman answers.
+/// Whether a question over Docker's socket would start Docker. After somebody stopped it, systemd keeps the socket
+/// (docker.socket) and starts Docker again for whoever asks. Only a computer with that unit is meant, and only where the
+/// processes of others can be seen: elsewhere, as with Podman under Docker's name, the socket is asked as ever.
+fn would_start_docker(root: &Path) -> bool {
+    let has_unit = ["etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"].iter().any(|f| root.join(f).join("docker.socket").exists());
+    let name = |id: &str| std::fs::read_to_string(root.join("proc").join(id).join("comm")).ok();
+    if !has_unit || name("1").is_none() {
+        return false;
+    }
+    let all = std::fs::read_dir(root.join("proc")).into_iter().flatten().flatten();
+    !all.filter_map(|e| name(e.file_name().to_str().filter(|n| n.bytes().all(|b| b.is_ascii_digit()))?)).any(|n| n.trim() == "dockerd")
+}
+
+/// None when neither Docker nor Podman answers, or Docker is stopped.
 fn ask_containers() -> Option<Vec<Container>> {
-    SOCKETS.iter().find_map(|socket| {
+    SOCKETS.iter().filter(|s| **s != SOCKETS[0] || !would_start_docker(Path::new("/"))).find_map(|socket| {
         let body = ask_socket(socket, "/containers/json?all=1")?;
+        // One that was cut or is something else is no answer, and not one without trouble.
+        serde_json::from_slice::<Vec<Value>>(&body).ok()?;
         let more = |id: &str| serde_json::from_slice(&ask_socket(socket, &format!("/containers/{id}/json"))?).ok();
         Some(containers_in(&body, &more))
     })
@@ -433,7 +558,7 @@ fn ask_containers() -> Option<Vec<Container>> {
 /// long or the system taking its memory back, and only the container's own page (`more`) says which. One that ended
 /// with an error though it is to be started again whenever it ends was stopped by hand: else it would be running. But
 /// one that Docker could not start at all, as when its port was taken, is left as it is, with the codes 125 to 128 or
-/// the reason on its page (review040z 2).
+/// the reason on its page.
 fn containers_in(body: &[u8], more: &dyn Fn(&str) -> Option<Value>) -> Vec<Container> {
     let Ok(Value::Array(all)) = serde_json::from_slice::<Value>(body) else { return Vec::new() };
     let mut found: Vec<Container> = all
@@ -444,7 +569,15 @@ fn containers_in(body: &[u8], more: &dyn Fn(&str) -> Option<Value>) -> Vec<Conta
             let page = || more(c["Id"].as_str().filter(|id| id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit()))?);
             let standing = match c["State"].as_str()? {
                 "running" if status.contains("(unhealthy)") => Standing::Unhealthy,
-                "running" | "created" | "paused" | "removing" => return None,
+                // One whose first start failed, for example because its port was taken, stays as it was made.
+                "created" => {
+                    let start = page().map(|p| p["State"].clone())?;
+                    if start["Error"].as_str().unwrap_or("").is_empty() && start["ExitCode"].as_i64().unwrap_or(0) == 0 {
+                        return None;
+                    }
+                    Standing::Failed
+                }
+                "running" | "paused" | "removing" => return None,
                 "restarting" => Standing::Restarting,
                 "exited" | "stopped" => {
                     let code = status.split_once('(').and_then(|(_, r)| r.split(')').next()?.parse::<i32>().ok());
@@ -479,28 +612,29 @@ mod tests {
     #[test]
     fn the_helpers_parts_are_read_as_people_write_them() {
         let read = |t: &str| Parts::read(t.split(' '));
-        let both = Parts { disks: true, containers: true };
+        let both = Parts { disks: true, containers: true, power: false };
         assert_eq!(read("disks,containers"), Some(both));
         assert_eq!(read("containers disks"), Some(both));
-        assert_eq!(read("disks"), Some(Parts { disks: true, containers: false }));
+        assert_eq!(read("disks"), Some(Parts { disks: true, ..Default::default() }));
         assert_eq!(read("none"), Some(Parts::default()));
+        assert_eq!(read("power,disks"), Some(Parts { disks: true, containers: false, power: true }));
         assert_eq!((read(""), read("disk"), read("disks,all")), (None, None, None));
     }
 
     /// The helper has no network and can write nothing but its own folder; a helper for containers alone has none of
     /// root's rights over the disks.
     #[test]
-    fn the_helper_is_held_to_its_two_tasks() {
-        let both = unit_text(Parts { disks: true, containers: true });
-        assert!(both.contains("--helper-run disks containers\n") && both.contains("PrivateNetwork=yes") && both.contains("ProtectSystem=strict"));
-        assert!(!both.contains("ReadWritePaths") && !both.contains("ProtectClock"), "review040l F2");
-        let only = unit_text(Parts { disks: false, containers: true });
+    fn the_helper_is_held_to_its_tasks() {
+        let both = unit_text(Parts { disks: true, containers: true, power: true });
+        assert!(both.contains("--helper-run disks containers power\n") && both.contains("PrivateNetwork=yes") && both.contains("ProtectSystem=strict"));
+        assert!(!both.contains("ReadWritePaths") && !both.contains("ProtectClock"), "the disks stay open to it");
+        let only = unit_text(Parts { containers: true, ..Default::default() });
         assert!(only.contains("CapabilityBoundingSet=\n") && only.contains("PrivateDevices=yes") && !only.contains("CAP_SYS"));
     }
 
     #[test]
     fn a_disks_answer_is_read() {
-        // As a plain scan writes it: a SATA disk is called scsi (review040l F1).
+        // As a plain scan writes it: a SATA disk is called scsi.
         let scan = br#"{"devices":[{"name":"/dev/sda","type":"scsi"},{"name":"/dev/nvme0","type":"nvme"},{"name":"--bad","type":"x"}]}"#;
         assert_eq!(devices_in(scan), [("/dev/sda".into(), None), ("/dev/nvme0".into(), Some("nvme".into()))]);
         let say = |text: &str| disk_in(text.as_bytes(), "/dev/sda").map(|d| (d.name, d.health));
@@ -511,11 +645,10 @@ mod tests {
         // Asleep, or not a disk that keeps such figures: no verdict.
         assert_eq!(say(r#"{"smartctl":{"exit_status":2,"messages":[{"string":"Device is in STANDBY mode, exit(2)"}]}}"#), None);
         assert_eq!(say("not json"), None);
-        // review040l F20.
         assert_eq!(say(r#"{"smart_status":{"passed":true},"ata_smart_attributes":{"table":[{"id":197,"name":"Bogus_Current_Pend_Sect","raw":{"value":1}}]}}"#).unwrap().1, Health::Good);
     }
 
-    /// review040l F7 and F10: a disk that sleeps keeps its last answer; one that is awake and says nothing is a warning
+    /// A disk that sleeps keeps its last answer; one that is awake and says nothing is a warning
     /// the second time; and disks that never say anything are not taken for healthy.
     #[test]
     fn a_disk_that_falls_silent_is_noticed() {
@@ -537,11 +670,11 @@ mod tests {
         assert_eq!(Disks::default().blind(), ["disks"]);
     }
 
-    /// review040z 4 and 5: the disks that never say anything are named beside one that does; a built-in disk that the
+    /// The disks that never say anything are named beside one that does; a built-in disk that the
     /// system lets go of is a warning, and one on USB is not; and disks behind one RAID card are told apart.
     #[test]
     fn missing_and_silent_disks_are_noticed() {
-        let good = |name: &str| Answer::Verdict(Disk { name: name.into(), health: Health::Good });
+        let good = |name: &str| Answer::Verdict(Disk { name: name.into(), health: Health::Good, tag: 0 });
         let of = |key: &str, answer: &Answer, built_in| (key.to_string(), key.split(' ').next().unwrap().to_string(), answer.clone(), built_in);
         let mut disks = Disks { left_out: vec!["sdz".into()], ..Default::default() };
         let health = |d: &Disks| d.found().into_iter().map(|d| (d.name, d.health)).collect::<Vec<_>>();
@@ -580,7 +713,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// review040l F8 and F15.
+    /// Docker that somebody stopped is not asked, since the question would start it again.
+    #[test]
+    fn a_stopped_docker_is_left_alone() {
+        let root = std::env::temp_dir().join(format!("hud-docker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |path: &str, text: &str| {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        };
+        put("proc/77/comm", "bash\n");
+        put("proc/version", "Linux\n");
+        assert!(!would_start_docker(&root), "no socket of systemd's");
+        put("usr/lib/systemd/system/docker.socket", "[Socket]\n");
+        assert!(!would_start_docker(&root), "the processes of others are hidden here");
+        put("proc/1/comm", "systemd\n");
+        assert!(would_start_docker(&root));
+        put("proc/812/comm", "dockerd\n");
+        assert!(!would_start_docker(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn how_a_container_ended_is_told_apart() {
         let body = br#"[{"Id":"aa","Names":["/killed"],"State":"exited","Status":"Exited (137) 2 hours ago"},
@@ -591,13 +744,16 @@ mod tests {
             {"Id":"../x","Names":["/odd"],"State":"exited","Status":"Exited (1) 2 hours ago"},
             {"Id":"cc","Names":["/port-taken"],"State":"exited","Status":"Exited (128) 2 hours ago"},
             {"Id":"ee","Names":["/no-address"],"State":"exited","Status":"Exited (255) 2 hours ago"},
-            {"Id":"dd","Names":["/ctrl-c"],"State":"exited","Status":"Exited (130) 2 hours ago"}]"#;
+            {"Id":"dd","Names":["/ctrl-c"],"State":"exited","Status":"Exited (130) 2 hours ago"},
+            {"Id":"ff","Names":["/never-started"],"State":"created","Status":"Created"},
+            {"Id":"ee","Names":["/first-start-failed"],"State":"created","Status":"Created"},
+            {"Names":["/not-told"],"State":"created","Status":"Created"}]"#;
         let more = |id: &str| -> Option<Value> {
-            assert!(["aa", "bb", "cc", "dd", "ee"].contains(&id), "{id}");
+            assert!(["aa", "bb", "cc", "dd", "ee", "ff"].contains(&id), "{id}");
             Some(json!({"State": {"OOMKilled": id == "aa", "Error": if id == "ee" { "cannot assign requested address" } else { "" }}, "HostConfig": {"RestartPolicy": {"Name": if ["cc", "ee"].contains(&id) { "unless-stopped" } else { "no" }}}}))
         };
         let failed: Vec<String> = containers_in(body, &more).into_iter().filter(|c| c.standing == Standing::Failed).map(|c| c.name).collect();
-        assert_eq!(failed, ["killed", "no-address", "odd", "once", "port-taken"]);
+        assert_eq!(failed, ["first-start-failed", "killed", "no-address", "odd", "once", "port-taken"]);
     }
 
     #[test]
@@ -620,6 +776,52 @@ mod tests {
         assert!(containers_in(b"{}", &|_| None).is_empty());
     }
 
+    /// The wear is taken only where its meaning is sure, and stays while the disk sleeps.
+    #[test]
+    fn a_disks_wear_is_read_where_it_is_certain() {
+        let sata = |known: bool, model: &str, id: u32, name: &str, value: u32| {
+            let raw = 100u32.saturating_sub(value);
+            used_in(json!({"in_smartctl_database": known, "model_name": model, "smart_status": {"passed": true}, "ata_smart_attributes": {"table": [{"id": 5, "name": "Reallocated_Sector_Ct", "value": 90}, {"id": id, "name": name, "value": value, "raw": {"value": raw}}]}}).to_string().as_bytes())
+        };
+        assert_eq!(used_in(br#"{"nvme_smart_health_information_log":{"percentage_used":7}}"#), Some(7));
+        assert_eq!(used_in(br#"{"nvme_smart_health_information_log":{"percentage_used":104}}"#), Some(104), "past its rated life, and working");
+        assert_eq!(sata(true, "Crucial_CT1050MX300SSD1", 202, "Percent_Lifetime_Remain", 35), Some(65));
+        assert_eq!(sata(true, "Another SSD", 202, "Percent_Lifetime_Remain", 97), None);
+        assert_eq!(sata(true, "CT1000MX500SSD1", 202, "Percent_Lifetime_Remain", 97), Some(3));
+        assert_eq!(sata(true, "INTEL SSDSC2KB48", 233, "Media_Wearout_Indicator", 99), Some(1));
+        assert_eq!(sata(true, "Samsung SSD 870 EVO", 177, "Wear_Leveling_Count", 95), Some(5));
+        assert_eq!(sata(true, "Another SSD", 177, "Wear_Leveling_Count", 95), None, "who knows what it counts");
+        let unknown = [("CT1000MX500SSD1", 202, "Percent_Lifetime_Remain"), ("Samsung SSD 870 EVO", 177, "Wear_Leveling_Count"), ("INTEL SSDSC2KB48", 233, "Media_Wearout_Indicator")];
+        assert_eq!(unknown.map(|(model, id, name)| sata(false, model, id, name, 97)), [None; 3], "a model that smartctl does not know, of a maker whose others are taken");
+        assert_eq!(unknown.map(|(model, id, name)| sata(true, model, id, name, 97)), [Some(3); 3]);
+        assert_eq!(sata(true, "WDC WDS100T2B0A", 230, "Media_Wearout_Indicator", 1), None, "the same name with another meaning");
+        assert_eq!([0, 200].map(|v| sata(true, "INTEL SSDSC2KB48", 233, "Media_Wearout_Indicator", v)), [None; 2]);
+        assert_eq!(sata(true, "Another SSD", 233, "Media_Wearout_Indicator", 99), None);
+        // Published answers of smartctl: the value of these two does not go with their life.
+        let published = |model: &str, id: u32, name: &str, value: u32, raw: u32| {
+            used_in(json!({"in_smartctl_database": true, "model_name": model, "ata_smart_attributes": {"table": [{"id": id, "name": name, "value": value, "raw": {"value": raw}}]}}).to_string().as_bytes())
+        };
+        assert_eq!([published("KINGSTON SA400S37240G", 231, "SSD_Life_Left", 1, 99), published("KINGSTON SA400S37120G", 231, "SSD_Life_Left", 22, 78), published("TS64GSSD370S", 169, "Remaining_Lifetime_Perc", 100, 74)], [None; 3]);
+        assert_eq!(published("CT500BX500SSD1", 202, "Percent_Lifetime_Remain", 100, 40), None, "its two figures do not agree");
+        assert_eq!(used_in(b"{}"), None);
+        let f = read_found(r#"{"at":1000,"disks":[{"name":"sda","health":"good"},{"name":"sdb","health":"good"}],"wear":[{"name":"sda","tag":7,"used":12}]}"#, 1000).unwrap();
+        assert_eq!((f.disks.len(), f.wear), (2, vec![Wear { name: "sda".into(), tag: 7, used: 12 }]));
+    }
+
+    /// Disks behind one RAID card have one device and, being of one model, one name.
+    #[test]
+    fn each_disk_behind_a_raid_card_keeps_its_own_wear() {
+        let mut disks = Disks::default();
+        for (n, serial, used) in [(0, "S1", 91), (1, "S2", 4), (2, "S3", 2), (0, "S1", 92)] {
+            let out = json!({"in_smartctl_database": true, "model_name": "SAMSUNG MZ7LH960HAJR-00005", "serial_number": serial, "ata_smart_attributes": {"table": [{"id": 177, "name": "Wear_Leveling_Count", "value": 100 - used, "raw": {"value": 0}}]}});
+            disks.worn(&format!("/dev/bus/0 megaraid,{n}"), "bus/0 SAMSUNG", out.to_string().as_bytes());
+        }
+        let mut used: Vec<u8> = disks.wear.iter().map(|w| w.1.used).collect();
+        used.sort_unstable();
+        let tags: std::collections::HashSet<u16> = disks.wear.iter().map(|w| w.1.tag).collect();
+        assert_eq!((used, tags.len(), tags.contains(&0)), (vec![2, 4, 92], 3, false));
+    }
+
     #[test]
     fn findings_read_back_until_they_are_old() {
         let text = r#"{"at":1000,"disks":[{"name":"sda","health":"warning"},{"name":"x","health":"?"}],"containers":[{"name":"web","state":"failed"}]}"#;
@@ -627,5 +829,78 @@ mod tests {
         assert_eq!((f.disks.len(), f.containers.len()), (1, 1));
         assert_eq!(read_found(text, 1001 + STALE), None);
         assert_eq!(read_found("{}", 0), None);
+        // What the processor drew is of a minute, so it is old much sooner.
+        let text = r#"{"at":1000,"disks":[],"containers":[],"power":31.5}"#;
+        assert_eq!((power_in(text, 1000 + POWER_STALE), power_in(text, 1001 + POWER_STALE)), ((Some(31.5), 0), (None, 0)));
+        let text = r#"{"at":1000,"power":null,"asleep":3}"#;
+        assert_eq!((power_in(text, 1000), power_in(text, 1001 + POWER_STALE), power_in("", 0)), ((None, 3), (None, 0), (None, 0)));
+    }
+
+    /// Only a disk with a motor counts as asleep, and only until something reads or writes it.
+    #[test]
+    fn the_disks_that_sleep_are_counted_until_they_are_used() {
+        let blocks = std::env::temp_dir().join(format!("hud-asleep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&blocks);
+        let write = |disk: &str, file: &str, text: &str| {
+            let path = blocks.join(disk).join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let work = |disk: &str, n: u32| write(disk, "stat", &format!("{n} 0 0 0 5 0 0 0 0 0 0"));
+        let mut disks = Disks::default();
+        for (disk, spins) in [("sda", "1"), ("sdb", "1"), ("sdc", "0"), ("sdd", "1")] {
+            write(disk, "queue/rotational", spins);
+            write(disk, "size", "7814037168");
+            work(disk, 10);
+            disks.moved.push((format!("/dev/{disk}"), 15));
+        }
+        let of = |disk: &str, answer: Answer| (format!("/dev/{disk} "), format!("/dev/{disk}"), answer, true);
+        disks.take(vec![of("sda", Answer::Asleep), of("sdb", Answer::Asleep), of("sdc", Answer::Asleep), of("sdd", Answer::Nothing)]);
+        assert_eq!(disks.at_rest(&blocks), 2, "the third has no motor, the fourth is awake");
+        work("sdb", 11);
+        assert_eq!(disks.at_rest(&blocks), 1);
+        disks.take(vec![of("sda", Answer::Nothing)]);
+        assert_eq!(disks.at_rest(&blocks), 0);
+        std::fs::remove_dir_all(blocks).unwrap();
+    }
+
+    /// smartctl's own answers to a scan (7.5): with a disk, with none at all, and one that failed.
+    #[test]
+    fn a_scan_that_found_nothing_is_not_one_that_failed() {
+        let none = br#"{"json_format_version":[1,0],"smartctl":{"version":[7,5],"argv":["smartctl","--scan","-j"],"exit_status":0}}"#;
+        let one = br#"{"smartctl":{"exit_status":0},"devices":[{"name":"/dev/nvme0","info_name":"/dev/nvme0","type":"nvme","protocol":"NVMe"}]}"#;
+        assert_eq!(scan_in(0, none), Some(Vec::new()));
+        assert_eq!(scan_in(0, one).map(|s| s.len()), Some(1));
+        let failed = br#"{"smartctl":{"exit_status":1,"messages":[{"string":"no rights","severity":"error"}]}}"#;
+        assert_eq!([scan_in(1, failed), scan_in(1, none), scan_in(0, b""), scan_in(0, b"{}")], [None, None, None, None]);
+    }
+
+    /// A computer that starts from a card has one disk, and that one goes.
+    #[test]
+    fn the_only_disk_that_goes_is_told() {
+        let one = |device: &str, built_in: bool| {
+            let good = Answer::Verdict(Disk { name: format!("{device} X"), health: Health::Good, tag: 0 });
+            vec![(format!("/dev/{device} "), format!("/dev/{device}"), good, built_in)]
+        };
+        let state = |d: &Disks| (d.found().iter().map(|d| d.health).collect::<Vec<_>>(), d.blind());
+        let mut disks = Disks::default();
+        disks.take(one("nvme0", true));
+        assert_eq!(state(&disks), (vec![Health::Good], vec![]));
+        // A scan that failed says nothing of it.
+        disks.not_scanned();
+        assert_eq!(state(&disks), (vec![], vec!["disks".to_string()]));
+        for _ in 0..3 {
+            disks.take(vec![]);
+            assert_eq!(state(&disks), (vec![Health::Warning], vec![]), "gone");
+        }
+        disks.take(one("nvme0", true));
+        assert_eq!(state(&disks), (vec![Health::Good], vec![]), "it is back");
+        // One on USB may have been unplugged, and where there never was one there is nothing to miss.
+        let mut stick = Disks::default();
+        stick.take(one("sda", false));
+        stick.take(vec![]);
+        let mut never = Disks::default();
+        never.take(vec![]);
+        assert_eq!([state(&stick), state(&never)], [(); 2].map(|_| (vec![], vec!["disks".to_string()])));
     }
 }

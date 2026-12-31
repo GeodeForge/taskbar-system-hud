@@ -11,12 +11,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// A temperature this close to its limit (about 84°C of 95) pulses: slowly, once every two seconds, deepening toward
 /// the
 /// text's own colour and back, so that it is noticed without nagging and never reads worse than it
-/// does still (review030 F3). It stays still when Windows' "Animation effects" are off.
+/// does still. It stays still when Windows' "Animation effects" are off.
 pub const PULSE: f64 = 0.8;
 const PULSE_SECONDS: f32 = 2.0;
 const PULSE_DEPTH: f32 = 0.35;
 
 pub fn animations_on() -> bool {
+    // A test's picture can show what is drawn where they are off, with Windows' own setting left alone.
+    #[cfg(test)]
+    if std::env::var_os("HUD_STILL").is_some() {
+        return false;
+    }
     let mut on = windows::core::BOOL(1);
     let asked = unsafe {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
@@ -60,6 +65,8 @@ pub struct Computer {
     /// The temperatures as written, and how warm they are (heat::warmth).
     pub cpu_heat: Option<(String, f64)>,
     pub gpu_heat: Option<(String, f64)>,
+    /// The processor's and the graphics chip's in degrees Celsius, while temperatures are shown.
+    pub celsius: [Option<f64>; 2],
     /// Another computer's name, as it gives it.
     pub host: Option<String>,
     /// The address it is listed at in Settings.
@@ -70,11 +77,16 @@ pub struct Computer {
     pub more: crate::more::More,
     /// What the triangle on its mini bars stands for, in words; empty when nothing needs a look (alert.rs).
     pub trouble: Vec<String>,
+    /// Its lines in the panel: all that needs a look, seen or not, but for what the person dismissed (dismiss.rs).
+    pub warnings: Vec<crate::dismiss::Warning>,
+    /// What is wrong with its disks, RAIDs, containers and battery and is not among those, because the person does not want
+    /// to be warned of it or has dismissed it. It stands with the plain readings.
+    pub unwarned: Vec<crate::dismiss::Warning>,
 }
 
 impl Computer {
     /// What another computer is called: the name it gives, or, until it has answered, the address it is listed at, so
-    /// that two computers not answering can be told apart (review033 F7).
+    /// that two computers not answering can be told apart.
     pub fn label(&self) -> String {
         match (&self.host, self.address.trim()) {
             (Some(host), _) if !host.is_empty() => host.clone(),
@@ -177,6 +189,8 @@ pub struct Line {
     pub want: Want,
     pub layout: Layout,
     pub band: Band,
+    /// Mini bars alone, as high as a graph: no name under them and no triangle, for the panel, which has both elsewhere.
+    pub bare: bool,
 }
 
 const GRAPH_HEIGHT: i32 = 28;
@@ -378,9 +392,8 @@ impl Painter {
         x + size.cx
     }
 
-    /// How wide the words are in a font, in pixels.
     /// The text cut with a mark to fit a width. Halved and not shortened letter by letter, since each try is measured
-    /// and the text can come from another computer (review040w 7).
+    /// and the text can come from another computer.
     pub fn fit(&self, text: &str, font: HFONT, room: i32) -> String {
         if self.text_width(text, font) <= room {
             return text.to_string();
@@ -397,6 +410,7 @@ impl Painter {
         cut(text, fits)
     }
 
+    /// How wide the words are in a font, in pixels.
     pub fn text_width(&self, s: &str, font: HFONT) -> i32 {
         let wide: Vec<u16> = s.encode_utf16().collect();
         let mut size = SIZE::default();
@@ -484,13 +498,14 @@ impl Painter {
     /// The light shade between each point's average and its higher second.
     fn shade(&mut self, points: &[Option<(f32, f32, f32)>], area: (i32, i32, i32, i32), color: Rgb) {
         let (x, y, w, h) = area;
-        let cw = self.out.w;
+        // Also inside the canvas: while an edge of the panel is dragged, that can be smaller than the rows are by then.
+        let (cw, ch) = (self.out.w, self.out.h);
         for pair in points.windows(2) {
             let (Some(a), Some(b)) = (pair[0], pair[1]) else { continue };
-            for xx in (a.0.ceil() as i32).max(x)..(b.0.ceil() as i32).min(x + w) {
+            for xx in (a.0.ceil() as i32).max(x).max(0)..(b.0.ceil() as i32).min(x + w).min(cw) {
                 let k = ((xx as f32 - a.0) / (b.0 - a.0).max(1e-3)).clamp(0.0, 1.0);
                 let (mean, most) = (a.1 + (b.1 - a.1) * k, a.2 + (b.2 - a.2) * k);
-                for yy in (most.round() as i32).max(y)..(mean.round() as i32).min(y + h) {
+                for yy in (most.round() as i32).max(y).max(0)..(mean.round() as i32).min(y + h).min(ch) {
                     blend(&mut self.out.pixels()[(yy * cw + xx) as usize], color, SHADE);
                 }
             }
@@ -501,7 +516,7 @@ impl Painter {
     fn line(&mut self, points: &[Option<(f32, f32, f32)>], area: (i32, i32, i32, i32), color: Rgb) {
         let (x, y, w, h) = area;
         let half = 0.7 * self.scale;
-        let mut cover = vec![0f32; (w * h) as usize];
+        let mut cover = vec![0f32; (w.max(0) * h.max(0)) as usize];
         for pair in points.windows(2) {
             let (Some(a), Some(b)) = (pair[0], pair[1]) else { continue };
             if b.0 < x as f32 {
@@ -535,7 +550,7 @@ impl Painter {
     /// The meters on the taskbar: one line, the whole canvas high.
     pub fn draw(&mut self, r: &Readings, want: Want, layout: Layout, fresh: bool, glide: f32) {
         let band = Band { x: 0, y: 0, h: self.out.h };
-        self.draw_lines(r, &[Line { want, layout, band }], None, fresh, glide);
+        self.draw_lines(r, &[Line { want, layout, band, bare: false }], None, fresh, glide);
     }
 
     /// Several lines of meters, on a painted ground or on nothing (the taskbar shows through). `extra` draws more words
@@ -601,7 +616,7 @@ impl Painter {
         } else {
             ((0xff, 0xff, 0xff), (0xbd, 0xb8, 0xc8))
         };
-        let Line { want, layout, band } = *line;
+        let Line { want, layout, band, .. } = *line;
         let pct = |t: &Track| t.last().map(|v| format!("{v:.0}%"));
         let speeds = |n: Option<(f64, f64)>| (n.map(|n| format!("\u{2193} {}", fmt_rate(n.0))), n.map(|n| format!("\u{2191} {}", fmt_rate(n.1))));
         let (bold, small) = (self.bold, self.small);
@@ -641,7 +656,7 @@ impl Painter {
             let m = cell.meter;
             if let Some(block) = cell.block {
                 // The start of the name, once for each computer, in the middle under its bars.
-                if named != Some(block) {
+                if named != Some(block) && !line.bare {
                     named = Some(block);
                     let (mut head, mut tail) = minis.iter().position(|k| *k == computer(m)).map(|i| labels[i].clone()).unwrap_or_default();
                     let tiny = self.tiny;
@@ -743,20 +758,41 @@ impl Painter {
     /// The top and the bottom of the mini bars in a line: as tall as leaves room for the name under them.
     fn mini_rows(&self, band: Band) -> (i32, i32) {
         let name = self.px(13);
-        let bars = (band.h - name - self.px(6)).clamp(self.px(10), self.px(27));
+        let bars = crate::within(band.h - name - self.px(6), self.px(10), self.px(27));
         let top = band.y + (band.h - bars - name) / 2;
         (top, top + bars)
     }
 
+    /// The top left corner and the width of the triangle for a computer's mini bars. It pulses over the middle of the
+    /// name, which is there to read in between. Standing still it would hide it for good, so it stands above the name
+    /// then, at the top right corner of the bars, as it does on the icon.
+    fn mark_at(&self, band: Band, block: i32, moving: bool) -> (i32, i32, f32) {
+        let (top, bottom) = self.mini_rows(band);
+        let left = band.x + self.px(block);
+        if !moving {
+            let wide = self.px(12);
+            return (left + self.px(MINI_BLOCK) - wide, top, wide as f32);
+        }
+        let wide = self.px(16);
+        let tall = (wide as f32 * crate::mark::TALL).ceil() as i32;
+        (left + (self.px(MINI_BLOCK) - wide) / 2, (bottom + self.px(13) - tall).min(band.y + band.h - tall), wide as f32)
+    }
+
     /// One computer's mini bars: CPU, RAM and GPU, then download and upload side by side in the last bar's place. Each
     /// glides from the reading before to the newest. CPU and GPU take the colour of their temperature, as in the icon by
-    /// the clock, and download and upload their colours in the log window. The triangle pulses over the name while something needs a look.
-    fn draw_mini(&mut self, r: &Readings, want: Want, layout: Layout, band: Band, glide: f32) {
+    /// the clock, and download and upload their colours in the log window. The triangle pulses over the name while something needs a look, or stands beside
+    /// the bars where Windows lets nothing move.
+    fn draw_mini(&mut self, r: &Readings, &Line { want, layout, band, bare }: &Line, glide: f32) {
         let palette = crate::look::Palette::plain(!r.light);
-        let (top, bottom) = self.mini_rows(band);
+        let (top, bottom) = if bare {
+            let top = band.y + (band.h - self.px(GRAPH_HEIGHT)) / 2;
+            (top, top + self.px(GRAPH_HEIGHT))
+        } else {
+            self.mini_rows(band)
+        };
         let (track, faint) = bar_grey(r.light);
         let (down, up) = (palette.series[0], palette.series[1]);
-        let mut marked = None;
+        let (mut marked, moving) = (None, animations_on());
         for cell in cells(layout, want) {
             let Some(block) = cell.block else { continue };
             let m = cell.meter;
@@ -792,28 +828,29 @@ impl Painter {
                     self.hline(from, to, y, color, lit);
                 }
             }
-            if !c.trouble.is_empty() && marked != Some(block) {
+            if !c.trouble.is_empty() && marked != Some(block) && !bare {
                 marked = Some(block);
-                let strength = crate::mark::name_now();
-                let wide = self.px(16) as f32;
-                let tall = (wide * crate::mark::TALL).ceil() as i32;
-                let x0 = band.x + self.px(block) + (self.px(MINI_BLOCK) - self.px(16)) / 2;
-                let y0 = (bottom + self.px(13) - tall).min(band.y + band.h - tall);
-                for y in 0..tall {
-                    for x in 0..wide as i32 {
-                        let (gold, edge) = crate::mark::cover(x as f32 + 0.5, y as f32 + 0.5, wide);
-                        self.dot(x0 + x, y0 + y, crate::mark::OUTLINE, (gold + edge) * strength);
-                        self.dot(x0 + x, y0 + y, crate::mark::GOLD, gold * strength);
-                    }
-                }
+                let (x, y, wide) = self.mark_at(band, block, moving);
+                self.mark(x, y, wide, crate::mark::name_now(moving));
+            }
+        }
+    }
+
+    /// The gold triangle with its top left corner at a place, as strongly as given.
+    pub fn mark(&mut self, x0: i32, y0: i32, wide: f32, strength: f32) {
+        for y in 0..(wide * crate::mark::TALL).ceil() as i32 {
+            for x in 0..wide as i32 {
+                let (gold, edge) = crate::mark::cover(x as f32 + 0.5, y as f32 + 0.5, wide);
+                self.dot(x0 + x, y0 + y, crate::mark::OUTLINE, (gold + edge) * strength);
+                self.dot(x0 + x, y0 + y, crate::mark::GOLD, gold * strength);
             }
         }
     }
 
     fn draw_graphs(&mut self, r: &Readings, line: &Line, glide: f32) {
-        let Line { want, layout, band } = *line;
+        let Line { want, layout, band, .. } = *line;
         if want.mini & want.modules.0 != 0 {
-            self.draw_mini(r, want, layout, band, glide);
+            self.draw_mini(r, line, glide);
         }
         let palette = crate::look::Palette::plain(!r.light);
         let (one, two) = (palette.series[0], palette.series[1]);
@@ -884,12 +921,12 @@ impl Drop for Painter {
     }
 }
 
-/// `graphics` says whether it is graphics memory rather than RAM.
 /// This computer's name, as other computers show it.
 fn own_name() -> String {
     std::env::var("COMPUTERNAME").map(|n| crate::detail::tidy(&n).to_ascii_lowercase()).unwrap_or_else(|_| tr("This computer").into())
 }
 
+/// `graphics` says whether it is graphics memory rather than RAM.
 fn of(m: Memory, graphics: bool) -> String {
     let gb = |b: u64| format!("{:.1}", b as f64 / (1u64 << 30) as f64);
     let (alone, both) = if graphics {
@@ -957,33 +994,60 @@ pub fn mini_labels(hosts: &[String]) -> Vec<(String, String)> {
     found.into_iter().map(Option::unwrap_or_default).collect()
 }
 
-/// What the panel says beside a computer's graphs: what needs a look first, marked as a warning, then the extra
-/// figures, as many lines as a row holds.
-pub fn panel_lines(warnings: &[String], m: &crate::more::More, most: usize) -> Vec<(String, bool)> {
-    let mut lines: Vec<(String, bool)> = Vec::new();
-    if !warnings.is_empty() {
-        // How many there are, in case the line is cut.
-        let count = if warnings.len() > 1 { format!("{}: ", warnings.len()) } else { String::new() };
-        lines.push((format!("\u{26a0} {count}{}", warnings.join(", ")), true));
-    }
-    let mut more = more_lines(m);
-    if lines.len() + more.len() > most && m.uptime.is_some() {
+/// What the panel says beside a computer's graphs: its extra figures, as many lines as a row holds, but for those that
+/// stand in red under it. `fits` says whether a line has the room it needs: a long name of a disk or a container is cut
+/// for it, and not what is said of it.
+pub fn plain_lines(c: &Computer, most: usize, fits: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let unwarned: Vec<String> = c.unwarned.iter().map(|w| w.fitted(fits)).collect();
+    let lines = |m: &crate::more::More| -> Vec<String> { more_lines(m, &unwarned, &c.warnings).into_iter().filter(|l| unwarned.contains(l) || !c.warnings.iter().any(|w| &w.text() == l)).collect() };
+    let mut all = lines(&c.more);
+    if all.len() > most && c.more.uptime.is_some() {
         // Uptime is the figure that asks for nothing, so it goes first; the hover note on the taskbar keeps it.
-        more = more_lines(&crate::more::More { uptime: None, ..m.clone() });
+        all = lines(&crate::more::More { uptime: None, ..c.more.clone() });
     }
-    lines.extend(more.into_iter().map(|l| (l, false)));
-    lines.truncate(most);
-    lines
+    all.truncate(most);
+    all
 }
 
-/// A computer's extra figures in words, a line each: uptime, disk activity, waiting updates and stopped containers.
-pub fn more_lines(m: &crate::more::More) -> Vec<String> {
+/// A laptop's battery or a UPS, in words.
+pub fn battery_line(b: &crate::more::Battery) -> String {
+    match (b.ups, b.plugged) {
+        (false, true) => fill("Battery {0}%, plugged in", &[&b.charge]),
+        (false, false) => fill("Battery {0}%", &[&b.charge]),
+        (true, true) => fill("UPS {0}%, on mains power", &[&b.written()]),
+        (true, false) => fill("UPS {0}%, power out", &[&b.written()]),
+    }
+}
+
+/// The same for the hover notes, which have room for every line.
+fn all_lines(c: &Computer) -> Vec<String> {
+    let unwarned: Vec<String> = c.unwarned.iter().map(|w| w.text()).collect();
+    more_lines(&c.more, &unwarned, &c.warnings)
+}
+
+/// A computer's extra figures in words, a line each: disk activity, the battery, what is wrong and not warned of
+/// (`unwarned`), the network's reach, uptime, waiting updates, stopped containers, and what else the person has watched.
+/// What stopped or is out of reach is written in red elsewhere (`red`), and stands here only where the person does not
+/// want to be warned of it or has dismissed it.
+pub fn more_lines(m: &crate::more::More, unwarned: &[String], red: &[crate::dismiss::Warning]) -> Vec<String> {
     let mut lines = Vec::new();
+    // First, since what is missing may be a trouble that was in red before: its silence is not health.
+    if m.early() || m.stuck {
+        lines.push(tr("Some readings are missing now.").to_string());
+    }
     if let Some((read, write)) = m.disk {
         lines.push(fill("Disk: read {0}, write {1}", &[&fmt_rate(read), &fmt_rate(write)]));
     }
+    if let Some(b) = m.battery {
+        lines.push(battery_line(&b));
+    }
+    if let Some(p) = m.power {
+        lines.push(fill("Power about {0}", &[&crate::power::watts(p.watts)]));
+    }
+    let (near, devices) = crate::watched::reach_lines(&m.reach);
+    lines.extend(near);
     if let Some((days, hours, minutes)) = m.uptime.map(crate::more::uptime_parts) {
-        lines.push(if days > 0 { fill("Up {0} d {1} h", &[&days, &hours]) } else { fill("Up {0} h {1} min", &[&hours, &minutes]) });
+        lines.push(if days > 0 { fill("Running for {0} d {1} h", &[&days, &hours]) } else { fill("Running for {0} h {1} min", &[&hours, &minutes]) });
     }
     let waiting = m.updates.filter(|n| *n > 0).map(|n| fill("Updates waiting: {0}", &[&n]));
     let restart = m.restart.then(|| tr("Restart needed").to_string());
@@ -992,10 +1056,18 @@ pub fn more_lines(m: &crate::more::More) -> Vec<String> {
     if !both.is_empty() {
         lines.push(both.join(" \u{b7} "));
     }
+    // After what waits for the person to do: a worn battery stays worn, and would hide it for good.
+    lines.extend_from_slice(unwarned);
     let stopped = m.containers.iter().filter(|c| !c.standing.trouble()).count();
     if stopped > 0 {
         lines.push(fill("Containers stopped: {0}", &[&stopped]));
     }
+    lines.extend(devices);
+    let plain = |text: &String| !red.iter().any(|w| &w.text() == text);
+    lines.extend(m.reach.iter().filter(|r| r.answer == crate::watched::Answer::Out).map(crate::watched::reach_text).filter(plain));
+    lines.extend(crate::watched::watched_lines(&m.watched));
+    lines.extend(m.watched.iter().filter(|w| w.running == Some(false)).map(crate::watched::stopped_text).filter(plain));
+    lines.extend(m.protection.map(|p| crate::watched::protection_line(&p)));
     lines
 }
 
@@ -1010,7 +1082,7 @@ pub fn mini_note(r: &Readings, k: usize) -> String {
         lines.push(gpu);
     }
     lines.push(net);
-    lines.extend(more_lines(&c.more));
+    lines.extend(all_lines(c));
     lines.join("\n")
 }
 
@@ -1034,9 +1106,9 @@ fn meter_notes(r: &Readings, k: usize) -> [String; 4] {
         gpu += &format!("\n{}", of(m, true));
     }
     // So that a missing temperature is not taken for a fault. Only where the processor's
-    // temperature is shown, or the note would point at nothing (review030 F2).
+    // temperature is shown, or the note would point at nothing.
     if c.gpu_built_in && c.gpu_heat.is_none() && c.cpu_heat.is_some() {
-        gpu += &format!("\n{}", tr("Built into the processor, so its heat is shown with the CPU."));
+        gpu += &format!("\n{}", tr("The graphics chip is built into the processor, so its temperature is shown with the CPU."));
     }
     let mut net = c
         .net_detail
@@ -1052,7 +1124,7 @@ pub fn notes(r: &Readings) -> Vec<String> {
     let mut found = Vec::new();
     for (k, c) in r.computers.iter().enumerate() {
         let mut each = meter_notes(r, k);
-        for line in more_lines(&c.more) {
+        for line in all_lines(c) {
             each[0] += &format!("\n{line}");
         }
         let host = c.label();
@@ -1065,9 +1137,9 @@ pub fn notes(r: &Readings) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// review033 F7: a computer that has not answered is called by its address; a long name is cut with a mark.
+    /// A computer that has not answered is called by its address; a long name is cut with a mark.
     #[test]
-    fn f7_a_silent_computer_is_called_by_its_address() {
+    fn a_silent_computer_is_called_by_its_address() {
         let mut c = Computer { address: " 100.64.0.7:8770 ".into(), ..Default::default() };
         assert_eq!(c.label(), "100.64.0.7:8770");
         c.host = Some("nas".into());
@@ -1077,13 +1149,27 @@ mod tests {
         assert_eq!(cut("laptop", 16), "laptop");
     }
 
+    /// The triangle that stands still leaves the name under the bars free, and stays in its computer's block.
+    #[test]
+    fn a_still_triangle_hides_no_name() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for high in [32, 40, 48, 72] {
+                let h = (high as f32 * scale) as i32;
+                let p = unsafe { Painter::new(200, h, scale) }.unwrap();
+                let band = Band { x: 0, y: 0, h };
+                let (x, y, wide) = p.mark_at(band, 60, false);
+                assert!(y >= 0 && y + (wide * crate::mark::TALL).ceil() as i32 <= p.mini_rows(band).1, "{high} at {scale}");
+                assert!(x >= p.px(60) && x + wide as i32 <= p.px(60) + p.px(MINI_BLOCK), "{high} at {scale}");
+            }
+        }
+    }
+
     #[test]
     fn names_under_mini_bars_are_told_apart() {
         let names = |list: &[&str]| mini_labels(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>()).into_iter().map(|(a, b)| a + &b).collect::<Vec<_>>();
         assert_eq!(names(&["desktop", "a51-nas", "laptop", "pi"]), ["desktop", "a51-nas", "laptop", "pi"]);
         assert_eq!(names(&["raspberrypi1", "raspberrypi2", "nas"]), ["raspber1", "raspber2", "nas"]);
         assert_eq!(names(&["home-server", "homelab-server", ""]), ["home-ser", "homelab", ""]);
-        // review040w 11.
         assert_eq!(names(&["server-a1", "server-b1"]), ["server-a", "server-b"]);
         assert_eq!(names(&["homeserver1", "homeserver2"]), ["homeser1", "homeser2"]);
         assert_eq!(names(&["proxmox-01", "Proxmox-11", "pi"]), ["proxmo01", "Proxmo11", "pi"]);
@@ -1091,7 +1177,7 @@ mod tests {
         assert_eq!(names(&["raspberrypi", "raspberrypi2"]), ["raspberr", "raspber2"]);
         assert_eq!(names(&["storage-aaa1", "storage-aaa2", "storage-b"]), ["storaga1", "storaga2", "storag-b"]);
         assert_eq!(names(&["nas", "nas"]), ["nas", "nas"]);
-        // review040z 8: a label is not the same as another computer's whole name.
+        // A label is not the same as another computer's whole name.
         assert_eq!(names(&["nas-1", "nas-11"]), ["nas-1", "nas-11"]);
         assert_eq!(names(&["server-1", "server-2", "server-11", "server-12"]), ["server-1", "server-2", "server11", "server12"]);
     }
@@ -1111,10 +1197,9 @@ mod tests {
         assert!(lines[1].contains("md0") && lines[2] == "CPU 40%, 51\u{b0}C" && !note.contains("GPU"), "{note}");
         use crate::more::{Container, Standing};
         r.computers[1].more.containers = vec![Container { name: "web".into(), standing: Standing::Failed }, Container { name: "old".into(), standing: Standing::Stopped }];
-        let beside = panel_lines(&["web".to_string()], &r.computers[1].more, 3);
-        assert_eq!((beside.len(), beside[0].clone()), (3, ("\u{26a0} web".to_string(), true)));
-        assert!(beside[2].0.contains("Restart needed"), "{beside:?}");
-        assert!(note.contains("Up 2 d 7 h") && note.contains("8.0") && note.contains("Top speed 4.8 MB/s") && note.contains("Restart needed \u{b7} Updates waiting: 3") && note.contains("Disk: read 2.0 KB/s, write 0 B/s"), "{note}");
+        let beside = plain_lines(&r.computers[1], 3, &|_| true);
+        assert!(beside.len() == 3 && beside[1].contains("Restart needed") && beside[2].contains("Containers stopped: 1"), "uptime gave way: {beside:?}");
+        assert!(note.contains("Running for 2 d 7 h") && note.contains("8.0") && note.contains("Top speed 4.8 MB/s") && note.contains("Restart needed \u{b7} Updates waiting: 3") && note.contains("Disk: read 2.0 KB/s, write 0 B/s"), "{note}");
     }
 
     /// The empty part of a mini bar is the very grey of the icon's bars, with nothing drawn behind it.
@@ -1270,7 +1355,7 @@ mod tests {
     }
 
     /// At every moment of the pulse, a temperature near its limit stays at least as readable as the product asks of
-    /// every heat colour, 4.5 to 1 against the taskbar (review030 F3).
+    /// every heat colour, 4.5 to 1 against the taskbar.
     #[test]
     fn the_pulse_never_falls_below_the_contrast_floor() {
         for light in [false, true] {
@@ -1297,7 +1382,7 @@ mod tests {
         c
     }
 
-    /// The built-in graphics' note says its heat is shown with the CPU only when the CPU shows one (review030 F2), and
+    /// The built-in graphics' note says its heat is shown with the CPU only when the CPU shows one, and
     /// each other computer's notes carry its own name.
     #[test]
     fn the_built_in_note_points_only_at_a_temperature_that_is_shown() {
@@ -1307,7 +1392,7 @@ mod tests {
         r.computers[3] = Computer { host: Some("laptop".into()), ..computer(5.0, None, false) };
         let n = notes(&r);
         assert_eq!(n.len(), crate::place::METERS);
-        let claim = "Built into the processor";
+        let claim = "is built into the processor";
         assert!(!n[GPU].contains(claim), "{}", n[GPU]);
         assert!(n[4 + GPU].starts_with("nas\n") && n[4 + GPU].contains(claim), "{}", n[4 + GPU]);
         assert!(n[4 + CPU].contains("51°C"));

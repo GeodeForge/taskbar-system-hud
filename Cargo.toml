@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-system-hud"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "CPU, RAM, GPU and network meters on the Windows 11 taskbar, and a headless logger for Linux"
 license = "MIT"
@@ -15,10 +15,12 @@ windows = { version = "0.62", features = [
   "ApplicationModel",
   "ApplicationModel_Activation",
   "Data_Json",
+  "Devices_Power",
   "Foundation",
   "Services_Store",
   "Storage",
   "Storage_Search",
+  "System_Power",
   "Wdk_Graphics_Direct3D",
   "Wdk_System_Threading",
   "Win32_Foundation",
@@ -33,22 +35,30 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Imaging",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
+  "Win32_NetworkManagement_WindowsFirewall",
   "Win32_Networking_NetworkListManager",
   "Win32_Networking_WinHttp",
+  "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Packaging_Appx",
   "Win32_System_Com",
   "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_EventLog",
+  "Win32_System_IO",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_Performance",
   "Win32_System_ProcessStatus",
   "Win32_System_Recovery",
+  "Win32_System_Power",
   "Win32_System_Registry",
   "Win32_System_Rpc",
+  "Win32_System_SecurityCenter",
   "Win32_System_Services",
   "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
@@ -63,6 +73,7 @@ windows = { version = "0.62", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-numerics = "0.3"

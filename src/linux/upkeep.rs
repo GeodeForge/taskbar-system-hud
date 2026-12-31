@@ -7,6 +7,140 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+/// The computer's own batteries together, from the kernel. A mouse or a headset has a battery there too, marked as a
+/// device's.
+/// Without one of its own, the UPS that keeps it going when the power is out.
+pub fn battery() -> Option<crate::more::Battery> {
+    battery_in(Path::new("/sys/class/power_supply")).or_else(super::ups::read)
+}
+
+/// Whether something else than its battery feeds a laptop. None without a battery.
+pub fn plugged_in(folder: &Path) -> Option<bool> {
+    battery_in(folder).map(|b| b.plugged)
+}
+
+fn battery_in(folder: &Path) -> Option<crate::more::Battery> {
+    let (mut left, mut full, mut new, mut all_new, mut found) = (0.0, 0.0, 0.0, true, false);
+    // Whether the mains supply gives power, whether another one does, and what the batteries say of themselves.
+    let (mut mains, mut other, mut charging, mut discharging, mut resting) = (None, false, false, false, false);
+    for entry in std::fs::read_dir(folder).ok()?.flatten() {
+        let text = |name: &str| std::fs::read_to_string(entry.path().join(name)).ok().map(|t| t.trim().to_string());
+        let kind = text("type").unwrap_or_default();
+        if text("scope").as_deref() == Some("Device") {
+            continue;
+        }
+        if !["Battery", "UPS"].contains(&kind.as_str()) {
+            // 1 is on, and 2 is on with a voltage of the computer's choice.
+            let on = text("online").and_then(|t| t.parse::<u32>().ok()).map(|n| n > 0);
+            if kind == "Mains" {
+                mains = mains.max(on);
+            } else {
+                other |= on == Some(true);
+            }
+            continue;
+        }
+        if kind != "Battery" || text("present").as_deref() == Some("0") {
+            continue;
+        }
+        // In energy where the battery gives it, else in charge; two batteries in one laptop use the same one.
+        let figure = |what: &str| ["energy", "charge"].iter().find_map(|unit| text(&format!("{unit}_{what}"))?.parse::<f64>().ok());
+        let (l, f) = match (figure("now"), figure("full")) {
+            (Some(l), Some(f)) => (l, f),
+            _ => (text("capacity")?.parse().ok()?, 100.0),
+        };
+        match figure("full_design") {
+            Some(n) => new += n,
+            None => all_new = false,
+        }
+        (left, full, found) = (left + l, full + f, true);
+        let status = text("status");
+        charging |= status.as_deref() == Some("Charging");
+        discharging |= status.as_deref() == Some("Discharging");
+        resting |= matches!(status.as_deref(), Some("Full" | "Not charging"));
+    }
+    if !found {
+        return None;
+    }
+    // Unplugged means that the mains power is gone. A battery is used beside a charger that gives less than the
+    // computer takes, so that it discharges says little. A laptop that names no mains supply, as some
+    // that charge by USB alone, counts as unplugged only while nothing at all feeds it and its battery discharges. One
+    // with an empty mains socket is plugged in while another supply is there and its battery rests, being full or held
+    // at a limit.
+    let plugged = match mains {
+        _ if charging => true,
+        Some(on) => on || other && resting && !discharging,
+        None => other || !discharging,
+    };
+    let draining = !plugged || discharging && !charging;
+    crate::more::Battery::from_figures(left, full, all_new.then_some(new), plugged).map(|b| crate::more::Battery { draining, ..b })
+}
+
+#[cfg(test)]
+mod battery_tests {
+    use super::*;
+
+    #[test]
+    fn the_laptops_battery_is_found_and_the_mouses_is_not() {
+        let folder = std::env::temp_dir().join(format!("hud-power-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let put = |device: &str, files: &[(&str, &str)]| {
+            std::fs::create_dir_all(folder.join(device)).unwrap();
+            for (name, text) in files {
+                std::fs::write(folder.join(device).join(name), format!("{text}\n")).unwrap();
+            }
+        };
+        put("AC", &[("type", "Mains"), ("online", "0")]);
+        put("hidpp_battery_0", &[("type", "Battery"), ("scope", "Device"), ("capacity", "5"), ("status", "Discharging")]);
+        assert_eq!(battery_in(&folder), None);
+        put("BAT0", &[("type", "Battery"), ("status", "Discharging"), ("energy_now", "9000000"), ("energy_full", "30000000"), ("energy_full_design", "50000000")]);
+        assert_eq!(battery_in(&folder), Some(crate::more::Battery { charge: 30, plugged: false, health: Some(60), ups: false, draining: true }));
+        std::fs::remove_dir_all(folder.join("BAT0")).unwrap();
+        put("BAT1", &[("type", "Battery"), ("status", "Charging"), ("capacity", "77")]);
+        assert_eq!(battery_in(&folder), Some(crate::more::Battery { charge: 77, plugged: true, health: None, ups: false, draining: false }));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(battery_in(&folder), None);
+    }
+
+    /// A game on a small charger uses the battery too, and the laptop is plugged in all the same.
+    #[test]
+    fn unplugged_means_that_the_mains_power_is_gone() {
+        let folder = std::env::temp_dir().join(format!("hud-mains-{}", std::process::id()));
+        // The supplies, each with its type and `online`, and the battery's status.
+        let plugged = |supplies: &[(&str, &str)], status: &str| {
+            let _ = std::fs::remove_dir_all(&folder);
+            let put = |device: &str, name: &str, text: &str| {
+                std::fs::create_dir_all(folder.join(device)).unwrap();
+                std::fs::write(folder.join(device).join(name), format!("{text}\n")).unwrap();
+            };
+            for (i, (kind, online)) in supplies.iter().enumerate() {
+                put(&format!("S{i}"), "type", kind);
+                put(&format!("S{i}"), "online", online);
+            }
+            [("type", "Battery"), ("capacity", "88"), ("status", status)].iter().for_each(|(name, text)| put("BAT0", name, text));
+            battery_in(&folder).unwrap().plugged
+        };
+        for status in ["Discharging", "Not charging", "Full", "Unknown"] {
+            assert!(plugged(&[("Mains", "1")], status), "{status} with the charger in");
+            assert!(!plugged(&[("Mains", "0")], status), "{status} without it");
+            assert!(plugged(&[("Mains", "0"), ("Mains", "1")], status), "{status}, one of two chargers");
+            // No mains supply is named.
+            assert!(plugged(&[("USB", "1")], status) && plugged(&[("USB", "0"), ("Wireless", "2")], status), "{status} by USB");
+            assert_eq!(plugged(&[("USB", "0")], status), status != "Discharging", "{status}, USB empty");
+            assert_eq!(plugged(&[], status), status != "Discharging", "{status}, nothing named");
+        }
+        assert!(plugged(&[("Mains", "0")], "Charging"), "fed by something the mains supply does not know of");
+        // Full on USB-C, beside a mains socket with nothing in it.
+        for status in ["Charging", "Full", "Not charging"] {
+            assert!(plugged(&[("Mains", "0"), ("USB", "1")], status), "{status} by USB");
+            assert!(!battery_in(&folder).unwrap().draining, "{status} by USB");
+        }
+        for (supplies, status) in [([("Mains", "0"), ("USB", "0")], "Full"), ([("Mains", "0"), ("USB", "1")], "Discharging")] {
+            assert!(!plugged(&supplies, status), "{status} with {supplies:?}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
 pub fn uptime() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/uptime").ok()?;
     text.split_whitespace().next()?.parse::<f64>().ok().map(|s| s as u64)
@@ -29,7 +163,7 @@ fn disk_bytes(stats: &str, blocks: &Path) -> HashMap<String, (u64, u64)> {
             let f: Vec<&str> = l.split_whitespace().collect();
             let name = *f.get(2)?;
             // A real disk has a device of its own; a partition is not listed at the top of /sys/block. An NVMe disk with
-            // several controllers is there once more for each, as nvme0c0n1 beside nvme0n1 (review040l F17).
+            // several controllers is there once more for each, as nvme0c0n1 beside nvme0n1.
             let path = name.strip_prefix("nvme").is_some_and(|n| n.contains('c'));
             if path || !blocks.join(name).join("device").exists() {
                 return None;
@@ -53,6 +187,10 @@ impl Disks {
         if now.is_empty() || seconds < 0.2 {
             return None;
         }
+        // Without one that was there before too, nothing was measured, and that is not a speed of 0.
+        if !now.keys().any(|name| before.contains_key(name)) {
+            return None;
+        }
         let mut sum = (0u64, 0u64);
         for (name, (r, w)) in &now {
             if let Some((r0, w0)) = before.get(name) {
@@ -67,6 +205,10 @@ pub fn containers() -> Vec<Container> {
     super::helper::found().map(|f| f.containers).unwrap_or_default()
 }
 
+pub fn wear() -> Vec<crate::more::Wear> {
+    super::helper::found().map(|f| f.wear).unwrap_or_default()
+}
+
 pub fn blind() -> Vec<String> {
     if super::helper::fell_silent() {
         return vec!["helper".into()];
@@ -76,7 +218,7 @@ pub fn blind() -> Vec<String> {
 
 /// The address of the first connected hardware link, a cable before Wi-Fi, if the person lets others see it.
 pub fn mac() -> Option<[u8; 6]> {
-    if super::read_number((), crate::more::SHARE_WAKE) != Some(1) {
+    if !crate::more::wake_shared() {
         return None;
     }
     let root = Path::new("/sys/class/net");
@@ -98,7 +240,7 @@ pub fn restart_waits() -> bool {
 
 /// The numbers in a kernel's name, and its kind, which is the words between the dashes: 6.1.0-18-cloud-amd64 is 6, 1, 0,
 /// 18, 64 of the kind "cloud amd". A part that begins with a number is no word, since each release writes it in its own
-/// way: Debian 12's 6.1.0-44-amd64 becomes 6.12.41+deb13-amd64 in Debian 13 (review040z 13).
+/// way: Debian 12's 6.1.0-44-amd64 becomes 6.12.41+deb13-amd64 in Debian 13.
 fn kernel(name: &str) -> (Vec<u64>, String) {
     let numbers = name.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(|n| n.parse().unwrap_or(u64::MAX)).collect();
     let letters = |w: &str| w.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
@@ -140,8 +282,11 @@ pub fn updates_waiting() -> Option<u32> {
         return Some(dnf_count(&String::from_utf8_lossy(&out)));
     }
     if tool::find("pacman").is_some() {
-        let (_, out) = tool::ask("pacman", &["-Qu"], "", longest)?;
-        return u32::try_from(String::from_utf8_lossy(&out).lines().filter(|l| l.contains(" -> ") && !l.contains("[ignored]")).count()).ok();
+        // It ends with 1 when there are none, and also when it fails. Whether it finds itself in both of its lists, of what is
+        // installed and of what there is, tells the two apart.
+        let (code, out) = tool::ask("pacman", &["-Qu"], "", longest)?;
+        let works = || ["-Q", "-Si"].iter().all(|list| tool::ask("pacman", &[list, "pacman"], "", longest).is_some_and(|a| a.0 == 0));
+        return pacman_count(code, &String::from_utf8_lossy(&out), works);
     }
     None
 }
@@ -149,6 +294,12 @@ pub fn updates_waiting() -> Option<u32> {
 /// Only what is already installed and would change: a line "Inst name [old version] (new ...".
 fn apt_count(out: &str) -> u32 {
     out.lines().filter(|l| l.starts_with("Inst ") && l.split(' ').nth(2).is_some_and(|w| w.starts_with('['))).count() as u32
+}
+
+/// One line for each package, "name old -> new". One that the person holds back is marked as ignored.
+fn pacman_count(code: i32, out: &str, works: impl Fn() -> bool) -> Option<u32> {
+    let waiting = out.lines().filter(|l| l.contains(" -> ") && !l.contains("[ignored]")).count() as u32;
+    (code == 0 || code == 1 && works()).then_some(waiting)
 }
 
 /// One line for each package, "name.arch version repository", up to the list of obsolete ones.
@@ -196,7 +347,7 @@ mod tests {
         put("6.1.0-30-amd64", false);
         assert!(!newer_kernel("6.1.0-18-amd64", &root, before), "an older one, another kind, and one half removed");
         assert!(newer_kernel("6.1.0-9-amd64", &root, before), "18 is later than 9");
-        // review040l F18: one that was already there when the computer started is not waiting for a restart.
+        // One that was already there when the computer started is not waiting for a restart.
         assert!(!newer_kernel("6.1.0-9-amd64", &root, SystemTime::now() + Duration::from_secs(60)));
         put("6.12.41+deb13-amd64", true);
         assert!(newer_kernel("6.1.0-44-amd64", &root, before), "from Debian 12 to 13");
@@ -215,5 +366,23 @@ mod tests {
         let dnf = "\nkernel.x86_64   6.8.5-301.fc40   updates\nvim-common.x86_64  2:9.1.1-1.fc40  updates\nObsoleting Packages\nold.noarch 1 updates\n";
         assert_eq!(dnf_count(dnf), 2);
         assert_eq!((apt_count(""), dnf_count("")), (0, 0));
+    }
+
+    /// Disks that were not there at the look before have no speed yet, and that is not a speed of 0.
+    #[test]
+    fn a_speed_needs_the_same_disk_twice() {
+        let before = |names: &[&str]| Some((names.iter().map(|n| (n.to_string(), (5, 5))).collect(), Instant::now() - Duration::from_secs(5)));
+        for names in [&[][..], &["no-such-disk"]] {
+            let mut disks = Disks { before: before(names), ..Disks::open().unwrap() };
+            assert_eq!(disks.read(), None, "{names:?}");
+        }
+    }
+
+    /// pacman ends with 1 when nothing waits, and when it cannot tell.
+    #[test]
+    fn a_pacman_that_fails_does_not_say_that_nothing_waits() {
+        let some = "linux 6.1-1 -> 6.2-1\nglibc 2.40-1 -> 2.41-1 [ignored]\n";
+        assert_eq!(pacman_count(0, some, || panic!("not asked")), Some(1));
+        assert_eq!([pacman_count(1, "", || true), pacman_count(1, "", || false), pacman_count(127, "", || true)], [Some(0), None, None]);
     }
 }

@@ -1,10 +1,10 @@
 //! The window where a person sets, for each computer, how little space on a drive is worth a warning: a part of the
 //! drive, an amount, and whether either one is enough or both are needed. It opens over the settings window from the
-//! Alerts card, and saves for itself.
+//! Alerts card, and saves for itself: "or" and "and" at once, the figures with Save.
 
 use crate::drives::Limits;
 use crate::lang::tr;
-use crate::look::{control, mix, register, Look, Palette};
+use crate::look::{ask, at_once, control, may_close, mix, name_close, not_saved, register, Look, Palette};
 use crate::smooth::rounded;
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
@@ -17,9 +17,9 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: PCWSTR = w!("TaskbarSystemHudLimits");
+pub const CLASS: PCWSTR = w!("TaskbarSystemHudLimits");
 pub const TITLE: &str = texts!("Drive limits");
-const ABOUT: &str = texts!("Warn when a drive has less space left than this. With \"or\", one of the two is enough; with \"and\", both have to be true. 0 leaves a figure out.");
+const ABOUT: &str = texts!("You get a warning when a drive has less free space than this. With \"or\", it has to be below one of the two limits. With \"and\", it has to be below both. Type 0 to leave a limit out.");
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0 | WS_POPUP.0);
 
 const SAVE: usize = IDOK.0 as usize;
@@ -49,7 +49,7 @@ struct State {
     columns: Cell<i32>,
     /// The addresses of the computers, each on its row; nothing for this one.
     rows: Vec<String>,
-    /// Each row's figures as they are saved: Save is greyed while the boxes hold the same.
+    /// Each row as it is saved: Save is greyed while the window holds the same.
     saved: RefCell<Vec<Limits>>,
 }
 
@@ -72,7 +72,7 @@ fn outer(rows: usize, columns: i32, drawn: u32, dpi: u32) -> (i32, i32) {
 }
 
 /// The columns and the scale to draw at, so that all of it is on a screen with this much room: in one column on one
-/// stood upright, and smaller than the screen's own scale only where neither way fits (review040z 7).
+/// stood upright, and smaller than the screen's own scale only where neither way fits.
 fn fit(rows: usize, room: (i32, i32), dpi: u32) -> (i32, u32) {
     let ways: &[i32] = if rows > IN_COLUMN { &[2, 1] } else { &[1] };
     let mut best = (ways[0], 48);
@@ -148,9 +148,8 @@ unsafe fn read(window: HWND, k: usize) -> Limits {
     Limits { percent: number(PERCENT + k), gb: number(ROOM + k), both }
 }
 
-/// Opens it over the settings window, which waits until it is closed.
-pub fn show(parent: HWND) {
-    let saved = crate::drives::saved_limits();
+/// The computers that a choice can be made for: this one, by an empty address, and each in the list by its own.
+pub fn computers() -> Vec<String> {
     let mut rows = vec![String::new()];
     for wanted in crate::remote::saved() {
         let address = wanted.address.trim().to_string();
@@ -158,25 +157,38 @@ pub fn show(parent: HWND) {
             rows.push(address);
         }
     }
-    let rows: Vec<(String, Limits)> = rows.into_iter().map(|a| (a.clone(), crate::drives::limits_of(&saved, &a))).collect();
+    rows
+}
+
+/// Opens it over the settings window, which waits until it is closed.
+pub fn show(parent: HWND) {
+    let saved = crate::drives::saved_limits();
+    let rows: Vec<(String, Limits)> = computers().into_iter().map(|a| (a.clone(), crate::drives::limits_of(&saved, &a))).collect();
     unsafe {
-        let Some(window) = open(parent, &rows) else { return };
-        let _ = EnableWindow(parent, false);
-        let _ = ShowWindow(window, SW_SHOW);
-        let mut msg = MSG::default();
-        while IsWindow(Some(window)).as_bool() {
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                // The program is closing: the settings window's own loop has to hear of it too.
-                PostQuitMessage(msg.wParam.0 as i32);
-                break;
-            }
-            if !IsDialogMessageW(window, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        if let Some(window) = open(parent, &rows) {
+            wait_over(parent, window);
         }
-        let _ = EnableWindow(parent, true);
     }
+}
+
+/// Shows a window over the settings window, which waits until it is closed.
+pub unsafe fn wait_over(parent: HWND, window: HWND) {
+    let _ = EnableWindow(parent, false);
+    // A test opens windows without showing them.
+    let _ = ShowWindow(window, if cfg!(test) { SW_HIDE } else { SW_SHOW });
+    let mut msg = MSG::default();
+    while IsWindow(Some(window)).as_bool() {
+        if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+            // The program is closing: the settings window's own loop has to hear of it too.
+            PostQuitMessage(msg.wParam.0 as i32);
+            break;
+        }
+        if !IsDialogMessageW(window, &msg).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let _ = EnableWindow(parent, true);
 }
 
 /// Makes the window, in the middle of its owner, not yet shown.
@@ -280,10 +292,39 @@ fn scaled(v: i32, dpi: u32) -> i32 {
     (v as f32 * dpi as f32 / 96.0).round() as i32
 }
 
-/// Save is greyed while the window holds what is saved.
-unsafe fn can_save(window: HWND) {
+unsafe fn unsaved(window: HWND) -> bool {
+    state(window).is_some_and(|s| s.saved.borrow().iter().enumerate().any(|(k, saved)| read(window, k) != *saved))
+}
+
+unsafe fn save_all(state: &State, rows: &[Limits]) -> bool {
+    let all: Vec<(String, Limits)> = state.rows.iter().cloned().zip(rows.iter().copied()).collect();
+    crate::drives::save_limits(&all)
+}
+
+/// Saves the "or" or "and" just chosen on row k. Beside figures that are not saved yet it waits with them for Save.
+unsafe fn chose(window: HWND, k: usize) {
     let Some(state) = state(window) else { return };
-    let changed = state.saved.borrow().iter().enumerate().any(|(k, saved)| read(window, k) != *saved);
+    let (now, before) = (read(window, k), state.saved.borrow()[k]);
+    if now.both != before.both && (now.percent, now.gb) == (before.percent, before.gb) {
+        let mut rows = state.saved.borrow().clone();
+        rows[k] = now;
+        if save_all(state, &rows) {
+            *state.saved.borrow_mut() = rows;
+            crate::tell_meters();
+        } else {
+            for (id, on) in [(EITHER, !before.both), (BOTH, before.both)] {
+                SendMessageW(item(window, id + k), BM_SETCHECK, Some(WPARAM(on as usize)), None);
+            }
+            not_saved(window);
+        }
+    }
+    can_save(window);
+}
+
+/// Save is greyed while the window holds what is saved, and the button beside it says Close then.
+unsafe fn can_save(window: HWND) {
+    let changed = unsaved(window);
+    name_close(item(window, CANCEL), changed);
     let save = item(window, SAVE);
     if IsWindowEnabled(save).as_bool() != changed {
         let _ = EnableWindow(save, changed);
@@ -291,15 +332,17 @@ unsafe fn can_save(window: HWND) {
     }
 }
 
-unsafe fn save(window: HWND) {
-    let Some(state) = state(window) else { return };
-    let all: Vec<(String, Limits)> = state.rows.iter().enumerate().map(|(k, a)| (a.clone(), read(window, k))).collect();
-    if !crate::drives::save_limits(&all) {
-        MessageBoxW(Some(window), &HSTRING::from(tr("Windows did not save every setting. Please try again.")), w!("Taskbar System HUD"), MB_ICONWARNING);
-        return;
+/// Saves the whole window, and says whether it did.
+unsafe fn save(window: HWND) -> bool {
+    let Some(state) = state(window) else { return true };
+    let rows: Vec<Limits> = (0..state.rows.len()).map(|k| read(window, k)).collect();
+    if !save_all(state, &rows) {
+        ask(window, tr("Windows did not save every setting. Please try again."), MB_ICONWARNING);
+        return false;
     }
     crate::tell_meters();
     now_saved(window);
+    true
 }
 
 /// The window stays open, as the settings window does, with Save greyed until something changes again.
@@ -308,16 +351,53 @@ unsafe fn now_saved(window: HWND) {
     let held = (0..state.rows.len()).map(|k| read(window, k)).collect();
     *state.saved.borrow_mut() = held;
     let _ = SetFocus(Some(item(window, CANCEL)));
-    let _ = SetWindowTextW(item(window, CANCEL), &HSTRING::from(tr("Close")));
     can_save(window);
 }
 
 /// The window under this one is let go first, so that it comes forward and not another program's.
-unsafe fn close(window: HWND) {
+pub unsafe fn close(window: HWND) {
     if let Ok(parent) = GetWindow(window, GW_OWNER) {
         let _ = EnableWindow(parent, true);
     }
     let _ = DestroyWindow(window);
+}
+
+/// The box for the percentage of the first row, for the test of the settings window.
+#[cfg(test)]
+pub unsafe fn first_figure(window: HWND) -> HWND {
+    item(window, PERCENT)
+}
+
+/// The boxes that open over the settings window, or over each other.
+const BOXES: [PCWSTR; 5] = [CLASS, crate::warn_box::CLASS, crate::phone_box::CLASS, crate::watched_box::CLASS, crate::unplugged_box::CLASS];
+
+/// The box that is open over this window, if there is one.
+unsafe fn over(window: HWND) -> Option<HWND> {
+    BOXES.into_iter().find_map(|class| {
+        let mut last = None;
+        while let Ok(found) = FindWindowExW(None, last, class, None) {
+            if GetWindow(found, GW_OWNER).is_ok_and(|owner| owner == window) {
+                return Some(found);
+            }
+            last = Some(found);
+        }
+        None
+    })
+}
+
+/// Closes the boxes over a window that is told to close, the last one first. Each asks for itself what becomes of what was typed in it,
+/// which would go with the window under it. False if one stays, or has a question open that waits for its answer.
+pub unsafe fn close_over(window: HWND) -> bool {
+    while let Some(over) = over(window) {
+        if !close_over(over) || !IsWindowEnabled(over).as_bool() {
+            return false;
+        }
+        SendMessageW(over, WM_CLOSE, None, None);
+        if IsWindow(Some(over)).as_bool() {
+            return false;
+        }
+    }
+    true
 }
 
 unsafe fn paint_back(window: HWND, dc: HDC, state: &State) {
@@ -337,15 +417,16 @@ unsafe fn paint_back(window: HWND, dc: HDC, state: &State) {
 }
 
 extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _at_work = crate::look::AtWork::on(window);
     unsafe {
         let Some(state) = state(window) else { return DefWindowProcW(window, msg, wp, lp) };
         match msg {
             WM_COMMAND => {
                 match (wp.0 & 0xffff, (wp.0 >> 16) as u32) {
-                    (SAVE, BN_CLICKED) if IsWindowEnabled(item(window, SAVE)).as_bool() => save(window),
+                    (SAVE, BN_CLICKED) if IsWindowEnabled(item(window, SAVE)).as_bool() => drop(save(window)),
                     (CANCEL, BN_CLICKED) => close(window),
                     (id, EN_CHANGE) if is_box(id) => can_save(window),
-                    (id, BN_CLICKED) if matches!(id - id % 100, EITHER | BOTH) => can_save(window),
+                    (id, BN_CLICKED) if matches!(id - id % 100, EITHER | BOTH) => chose(window, id % 100),
                     (id, EN_SETFOCUS | EN_KILLFOCUS) if is_box(id) => {
                         let look = state.look.borrow();
                         let (x, y, w, h) = place(id, state.rows.len(), state.columns.get());
@@ -358,7 +439,9 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             DM_GETDEFID => return LRESULT((DC_HASDEFID << 16) as isize | SAVE as isize),
             WM_CLOSE => {
-                close(window);
+                if may_close(window, unsaved(window), || save(window)) {
+                    close(window);
+                }
                 return LRESULT(0);
             }
             WM_NOTIFY => {
@@ -374,7 +457,7 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 return state.look.borrow().color_of(HDC(wp.0 as *mut _), note, !note);
             }
             WM_ERASEBKGND => {
-                paint_back(window, HDC(wp.0 as *mut _), state);
+                at_once(HDC(wp.0 as *mut _), |dc| paint_back(window, dc, state));
                 return LRESULT(1);
             }
             WM_DPICHANGED => {
@@ -391,7 +474,7 @@ extern "system" fn on_message(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             WM_NCDESTROY => {
                 let old = SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut State;
-                drop(Box::from_raw(old));
+                crate::look::let_go(window, Box::from_raw(old));
             }
             _ => {}
         }
@@ -426,7 +509,7 @@ mod tests {
         }
     }
 
-    /// review040z 7: the whole window is on the screen, at the screen's own scale wherever that can be, and never below
+    /// The whole window is on the screen, at the screen's own scale wherever that can be, and never below
     /// three quarters of it.
     #[test]
     fn it_fits_common_screens() {
@@ -483,9 +566,12 @@ mod tests {
         }
     }
 
-    /// Save can be chosen only while something differs from what is saved, and saving leaves the window open.
+    /// "or" and "and" are saved at once where the figures beside them are saved, and go back if Windows refuses.
+    /// Save can be chosen only while something else differs, and saving leaves the window open.
     #[test]
-    fn save_is_greyed_until_something_changes() {
+    fn a_choice_is_saved_at_once_and_figures_with_save() {
+        let own = crate::trial::Settings::new("limits");
+        own.answer(IDCANCEL);
         let given = [(String::new(), Limits::default()), ("nas:8770".to_string(), Limits { percent: 5, gb: 40, both: false })];
         unsafe {
             let window = open(HWND::default(), &given).unwrap();
@@ -496,13 +582,23 @@ mod tests {
             // Put back as it was.
             let _ = SetWindowTextW(item(window, PERCENT + 1), w!("5"));
             assert!(!lit());
-            SendMessageW(item(window, BOTH), BM_CLICK, None, None);
-            assert!(read(window, 0).both && lit());
-            now_saved(window);
-            assert!(IsWindow(Some(window)).as_bool() && !lit());
-            SendMessageW(item(window, EITHER), BM_CLICK, None, None);
-            assert!(lit());
-            let _ = DestroyWindow(window);
+            let click = |id: usize| SendMessageW(item(window, id), BM_CLICK, None, None);
+            let held = |k: usize| crate::drives::limits_of(&crate::drives::saved_limits(), &given[k].0);
+            click(BOTH);
+            assert!(held(0).both && !lit());
+            own.refuse(true);
+            click(EITHER);
+            assert!(read(window, 0).both && held(0).both && !lit() && own.asked().len() == 1, "refused, so back as it was");
+            own.refuse(false);
+            // Beside a figure that is not saved yet it waits.
+            let _ = SetWindowTextW(item(window, PERCENT + 1), w!("9"));
+            click(BOTH + 1);
+            assert!(lit() && held(1) == given[1].1);
+            SendMessageW(window, WM_CLOSE, None, None);
+            assert!(IsWindow(Some(window)).as_bool() && own.asked().len() == 1, "asked, and it stays");
+            assert!(save(window) && !lit() && held(1) == Limits { percent: 9, gb: 40, both: true } && held(0).both);
+            SendMessageW(window, WM_CLOSE, None, None);
+            assert!(!IsWindow(Some(window)).as_bool() && own.asked().is_empty());
         }
     }
 }

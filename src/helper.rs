@@ -12,7 +12,7 @@ use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows::Win32::System::Services::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenEventW, WaitForSingleObject, INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, GetExitCodeProcess, OpenEventW, WaitForSingleObject, INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::System::Variant::{VariantToStringAlloc, VARIANT};
 use windows::Win32::System::Wmi::*;
@@ -33,7 +33,7 @@ const SERVICE: PCWSTR = w!("TaskbarSystemHudTemperature");
 const SERVICE_TITLE: PCWSTR = w!("Taskbar System HUD temperature");
 const INTEL_SERVICES: [PCWSTR; 2] = [w!("esifsvc"), w!("ipfsvc")];
 const OFFERED: PCWSTR = w!("TemperatureOffered");
-const FOLDER: &str = "Taskbar System HUD";
+pub const FOLDER: &str = "Taskbar System HUD";
 const FILE: &str = "taskbar-system-hud-helper.exe";
 const LIVE_KEY: PCWSTR = w!("SOFTWARE\\Taskbar System HUD");
 const LIVE_NAME: PCWSTR = w!("CpuTemperature");
@@ -42,23 +42,31 @@ const EVERY: Duration = Duration::from_secs(2);
 const FRESH_MS: u64 = 10_000;
 const TRIES: usize = 6;
 
-const MOVED: &str = texts!("The program file is no longer where it was when the meters started, so nothing was changed. \
-    Close the meters, open the program again and try once more.");
-const SHARED: &str = texts!("Other people who use this computer could change the program where it is now, \
-    so nothing was changed. This option needs a place that only you can change.\n\n\
-    Right-click the meters and choose \"Install and start with Windows\". Then try again.");
+const MOVED: &str = texts!("Nothing was changed, because the program file is no longer where it was when the meters started.\n\n\
+    1. Right-click the meters.\n\
+    2. Choose \"Close the meters\".\n\
+    3. Open the program again.\n\
+    4. Try once more.");
+const SHARED: &str = texts!("Nothing was changed, because other people who use this computer could change the program where it is now. This \
+    option needs a place that only you can change.\n\n\
+    To put the program in such a place:\n\n\
+    1. Right-click the meters.\n\
+    2. Choose \"Install and start when I sign in\".\n\
+    3. Try again.");
 
 const OFFER_IT: &str = texts!("Show the processor temperature as well?\n\n\
-    Yes: a small Windows service is added to this computer. It takes the temperature from Intel's own service and passes \
-    it to the meters. Windows will ask for your approval once. If Intel's service gives no temperature here, nothing is \
-    added.\n\n\
-    No: nothing is added. While the meters show no processor temperature, you can add it later: right-click the meters \
-    and open \"Temperature\".");
+    Yes: a small Windows service is added to this computer. A service is a program that runs in the background. This \
+    one takes the temperature from Intel's own service and passes it to the meters. Windows will ask for your \
+    approval once. If Intel's service gives no temperature here, nothing is added.\n\n\
+    No: nothing is added. While the meters show no processor temperature, you can add it later:\n\
+    1. Right-click the meters.\n\
+    2. Open \"Temperature\".");
 
 // The service's own small program, for people whose meters come from the Store.
 const ADD_IT: &str = texts!("Add the CPU temperature service?\n\n\
-    Yes: a small Windows service is added to this computer. It takes the processor temperature from Intel's own service \
-    and passes it to the meters, and it starts with Windows. Windows will ask for your approval.\n\n\
+    Yes: a small Windows service is added to this computer. A service is a program that runs in the background. This \
+    one takes the processor temperature from Intel's own service and passes it to the meters. It starts with Windows. \
+    Windows will ask for your approval.\n\n\
     No: nothing is added.");
 const REMOVE_IT: &str = texts!("The CPU temperature service is already on this computer. Do you want to remove it?\n\n\
     Yes: it is removed. Windows will ask for your approval.\n\n\
@@ -66,10 +74,11 @@ const REMOVE_IT: &str = texts!("The CPU temperature service is already on this c
 const IS_ADDED: &str = texts!("The CPU temperature service is added. The meters show the temperature after a few seconds.\n\n\
     To remove the service, open this file again.");
 const IS_REMOVED: &str = texts!("The CPU temperature service is removed.");
-const NOT_INTEL: &str = texts!("This computer does not have Intel's Dynamic Tuning service, which the temperature comes from, \
-    so nothing was added.");
-const SHARED_FILE: &str = texts!("Other people who use this computer could change this file where it is now, \
-    so nothing was changed. Move it to a folder of your own, such as Downloads, and open it again.");
+const NOT_INTEL: &str = texts!("Nothing was added. The temperature comes from Intel's Dynamic Tuning service, and this computer does not have \
+    that service.");
+const SHARED_FILE: &str = texts!("Nothing was changed, because other people who use this computer could change this file where it is now.\n\n\
+    1. Move it to a folder of your own, such as Downloads.\n\
+    2. Open it again.");
 
 static STOP: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
@@ -78,11 +87,12 @@ pub fn run_if_asked() -> bool {
         Some(ADD) => {
             if let Err(why) = add() {
                 say(tr(why));
+                std::process::exit(1);
             }
         }
         Some(REMOVE) => {
-            if !remove() {
-                say(tr("The CPU temperature service could not be removed. Restart Windows and try again."));
+            if !remove_or_say() {
+                std::process::exit(1);
             }
         }
         Some(OFFER) => offer(),
@@ -92,11 +102,23 @@ pub fn run_if_asked() -> bool {
     true
 }
 
-fn say(text: &str) {
+pub fn remove_or_say() -> bool {
+    let gone = remove();
+    if !gone {
+        say(tr("The CPU temperature service could not be removed.\n\n1. Restart Windows.\n2. Try again."));
+    }
+    gone
+}
+
+pub fn say(text: &str) {
     show(text, MB_ICONWARNING);
 }
 
-fn show(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+pub fn show(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    #[cfg(test)]
+    if let Some(answer) = crate::trial::answer(text) {
+        return answer;
+    }
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Taskbar System HUD"), style | MB_SETFOREGROUND) }
 }
 
@@ -113,7 +135,7 @@ fn offer() {
     let answer = show(tr(OFFER_IT), MB_YESNO | MB_ICONQUESTION);
     crate::save_number(OFFERED, 1);
     if answer == IDYES {
-        approved(true, false);
+        approved(ADD, false);
     }
 }
 
@@ -126,14 +148,14 @@ pub fn alone() {
     if show(tr(if there { REMOVE_IT } else { ADD_IT }), MB_YESNO | MB_ICONQUESTION) != IDYES {
         return;
     }
-    approved(!there, true);
+    let went_well = ended(if there { REMOVE } else { ADD }, true) == Some(0);
     // Anything that went wrong has been said by then, and a refused approval needs no words.
-    if added() != there {
+    if went_well && added() != there {
         show(tr(if there { IS_REMOVED } else { IS_ADDED }), MB_ICONINFORMATION);
     }
 }
 
-struct Handle(SC_HANDLE);
+pub struct Handle(pub SC_HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -143,11 +165,11 @@ impl Drop for Handle {
     }
 }
 
-fn manager(access: u32) -> Option<Handle> {
+pub fn manager(access: u32) -> Option<Handle> {
     unsafe { OpenSCManagerW(None, None, access).ok().map(Handle) }
 }
 
-fn open(manager: &Handle, name: PCWSTR, access: u32) -> Option<Handle> {
+pub fn open(manager: &Handle, name: PCWSTR, access: u32) -> Option<Handle> {
     unsafe { OpenServiceW(manager.0, name, access).ok().map(Handle) }
 }
 
@@ -157,26 +179,48 @@ pub fn offered() -> bool {
 }
 
 pub fn added() -> bool {
-    manager(SC_MANAGER_CONNECT).is_some_and(|m| open(&m, SERVICE, SERVICE_QUERY_STATUS).is_some())
+    is_there(SERVICE)
+}
+
+pub fn is_there(service: PCWSTR) -> bool {
+    manager(SC_MANAGER_CONNECT).is_some_and(|m| open(&m, service, SERVICE_QUERY_STATUS).is_some())
 }
 
 pub fn ask_windows(add: bool) {
-    std::thread::spawn(move || approved(add, false));
+    std::thread::spawn(move || approved(if add { ADD } else { REMOVE }, false));
 }
 
 /// Removes the service with the person's approval. True only once it is gone.
 pub fn remove_and_wait() -> bool {
-    approved(false, true);
+    approved(REMOVE, true);
     !added()
 }
 
-fn approved(add: bool, wait: bool) {
+/// Starts this program once more with these words, if Windows and the person agree to it. False only where they do not; what
+/// else keeps it from starting is said here.
+pub fn approved(what: &str, wait: bool) -> bool {
+    ended(what, wait).is_some()
+}
+
+/// As `approved`, with the exit code of the approved copy: 0 if it went well or was not waited for.
+fn ended(what: &str, wait: bool) -> Option<u32> {
+    // No test asks for an administrator's rights.
+    if cfg!(test) {
+        #[cfg(test)]
+        return crate::early::stand_in::approve(what).then_some(0);
+    }
     // Held until Windows has started the approved copy, and started by the place it really has, not by the
     // name it was opened under: that is the file and the folders that were checked.
-    let Some(held) = Image::hold() else { return say(tr(MOVED)) };
-    let Some(path) = held.path().filter(|_| held.is_private()) else { return say(tr(if cfg!(feature = "temperature") { SHARED_FILE } else { SHARED })) };
+    let Some(held) = Image::hold() else {
+        say(tr(MOVED));
+        return Some(1);
+    };
+    let Some(path) = held.path().filter(|_| held.is_private()) else {
+        say(tr(if cfg!(feature = "temperature") { SHARED_FILE } else { SHARED }));
+        return Some(1);
+    };
     let path = HSTRING::from(path.as_os_str());
-    let what = HSTRING::from(if add { ADD } else { REMOVE });
+    let what = HSTRING::from(what);
     let mut start = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
@@ -189,12 +233,15 @@ fn approved(add: bool, wait: bool) {
     unsafe {
         let started = ShellExecuteExW(&mut start).is_ok();
         drop(held);
+        let mut code = 0;
         if started && !start.hProcess.is_invalid() {
             if wait {
                 WaitForSingleObject(start.hProcess, INFINITE);
+                let _ = GetExitCodeProcess(start.hProcess, &mut code);
             }
             let _ = CloseHandle(start.hProcess);
         }
+        started.then_some(code)
     }
 }
 
@@ -351,13 +398,13 @@ fn helper_path() -> Option<PathBuf> {
     Some(crate::setup::known_folder(&FOLDERID_ProgramFiles)?.join(FOLDER).join(FILE))
 }
 
-fn state(service: &Handle) -> Option<SERVICE_STATUS_CURRENT_STATE> {
+pub fn state(service: &Handle) -> Option<SERVICE_STATUS_CURRENT_STATE> {
     let mut status = SERVICE_STATUS::default();
     unsafe { QueryServiceStatus(service.0, &mut status).ok()? };
     Some(status.dwCurrentState)
 }
 
-fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+pub fn wait_until(mut done: impl FnMut() -> bool) -> bool {
     for _ in 0..40 {
         if done() {
             return true;
@@ -369,8 +416,9 @@ fn wait_until(mut done: impl FnMut() -> bool) -> bool {
 
 fn add() -> Result<(), &'static str> {
     const NO_READING: &str =
-        texts!("This computer's Intel service did not give a processor temperature, so nothing was added.");
-    const NOT_ADDED: &str = texts!("The CPU temperature service could not be added. Nothing was kept.");
+        texts!("Nothing was added, because this computer's Intel service did not give a processor temperature.");
+    const NOT_ADDED: &str = texts!("The CPU temperature service could not be added, and nothing of it is left on this computer.");
+    const HALF_ADDED: &str = texts!("Something went wrong while adding the CPU temperature service. To correct this:\n\n1. Restart Windows.\n2. Wait a minute, and look at the meters. If they show the CPU temperature, you do not need to do anything else.\n3. If they do not, add the service again. If you can only remove it, remove it first and then add it.");
     const SILENT: &str = texts!("The CPU temperature service was added but gave no reading, so it was removed again.");
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -387,18 +435,16 @@ fn add() -> Result<(), &'static str> {
         return Err(NO_READING);
     }
     if !remove() {
-        return Err(texts!("An earlier CPU temperature service is still closing. Restart Windows and try again."));
+        return Err(texts!("An earlier CPU temperature service is still closing.\n\n1. Restart Windows.\n2. Try again."));
     }
     if create().is_none() {
-        remove();
-        return Err(NOT_ADDED);
+        return Err(if remove() { NOT_ADDED } else { HALF_ADDED });
     }
     let mut asking = Wanted::new();
     asking.set(true);
     if !wait_until(|| read().is_some()) {
         asking.set(false);
-        remove();
-        return Err(SILENT);
+        return Err(if remove() { SILENT } else { HALF_ADDED });
     }
     Ok(())
 }
@@ -439,9 +485,10 @@ fn create() -> Option<()> {
     }
 }
 
-fn remove() -> bool {
+/// Stops a service and takes it away. True also if there was none.
+pub fn remove_service(name: PCWSTR) -> bool {
     let Some(manager) = manager(SC_MANAGER_CONNECT) else { return false };
-    if let Some(service) = open(&manager, SERVICE, SERVICE_ALL_ACCESS) {
+    if let Some(service) = open(&manager, name, SERVICE_ALL_ACCESS) {
         unsafe {
             let mut status = SERVICE_STATUS::default();
             let _ = ControlService(service.0, SERVICE_CONTROL_STOP, &mut status);
@@ -450,10 +497,15 @@ fn remove() -> bool {
                 return false;
             }
         }
-    } else if added() {
+    } else if is_there(name) {
         return false;
     }
-    if !wait_until(|| !added()) {
+    drop(manager);
+    wait_until(|| !is_there(name))
+}
+
+fn remove() -> bool {
+    if !remove_service(SERVICE) {
         return false;
     }
     unsafe {
@@ -468,9 +520,14 @@ fn remove() -> bool {
 }
 
 fn serve() {
-    let mut name: Vec<u16> = unsafe { SERVICE.as_wide() }.iter().copied().chain([0]).collect();
+    dispatch(SERVICE, service_main);
+}
+
+/// Hands this process to Windows as a service, until that has stopped.
+pub fn dispatch(service: PCWSTR, main: unsafe extern "system" fn(u32, *mut PWSTR)) {
+    let mut name: Vec<u16> = unsafe { service.as_wide() }.iter().copied().chain([0]).collect();
     let table = [
-        SERVICE_TABLE_ENTRYW { lpServiceName: PWSTR(name.as_mut_ptr()), lpServiceProc: Some(service_main) },
+        SERVICE_TABLE_ENTRYW { lpServiceName: PWSTR(name.as_mut_ptr()), lpServiceProc: Some(main) },
         SERVICE_TABLE_ENTRYW::default(),
     ];
     unsafe {
@@ -491,9 +548,20 @@ extern "system" fn on_control(
     0
 }
 
-extern "system" fn service_main(_: u32, _: *mut PWSTR) {
+/// Waits so long, or until Windows stops the service. True once it is to stop.
+pub fn stopped_within(time: Duration) -> bool {
+    let stop = STOP.0.lock().unwrap();
+    *STOP.1.wait_timeout_while(stop, time, |stop| !*stop).unwrap().0
+}
+
+unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
+    as_service(SERVICE, publish);
+}
+
+/// What a service does while it runs, told to Windows before and after.
+pub fn as_service(service: PCWSTR, work: impl FnOnce()) {
     unsafe {
-        let Ok(handle) = RegisterServiceCtrlHandlerExW(SERVICE, Some(on_control), None) else { return };
+        let Ok(handle) = RegisterServiceCtrlHandlerExW(service, Some(on_control), None) else { return };
         let tell = |state| {
             let status = SERVICE_STATUS {
                 dwServiceType: SERVICE_WIN32_OWN_PROCESS,
@@ -504,7 +572,7 @@ extern "system" fn service_main(_: u32, _: *mut PWSTR) {
             let _ = SetServiceStatus(handle, &status);
         };
         tell(SERVICE_RUNNING);
-        publish();
+        work();
         tell(SERVICE_STOPPED);
     }
 }
@@ -544,9 +612,7 @@ fn publish() {
             } else {
                 intel = None;
             }
-            let stop = STOP.0.lock().unwrap();
-            let (stop, _) = STOP.1.wait_timeout_while(stop, EVERY, |stop| !*stop).unwrap();
-            if *stop {
+            if stopped_within(EVERY) {
                 break;
             }
         }

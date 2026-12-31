@@ -1,9 +1,10 @@
 // The Windows program: the meters on the taskbar. Included by main.rs on Windows only.
 
-use heat::{Unit, Zones};
+use heat::Unit;
 use paint::{Painter, Readings};
 use place::{cells, gaps_with_start, place_some_at, width, Gap, Layout, Modules, Want, CPU, GPU, METERS, NET, OWN, RAM};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
@@ -43,7 +44,7 @@ const MODULES_NAME: PCWSTR = w!("Meters");
 const MENU_INSTALL: usize = 5;
 const MENU_NEWS: usize = 40;
 const ONLY_ONE: PCWSTR = w!("Local\\TaskbarSystemHudOnlyOne");
-const NO_METERS: &str = texts!("Taskbar System HUD is already running, but its meters are not on the taskbar.\n\nIf they do not appear within a minute, restart the computer, or end \"Taskbar System HUD\" in Task Manager and open it again.");
+const NO_METERS: &str = texts!("Taskbar System HUD is already running, but its meters are not on the taskbar.\n\nIf they do not appear within a minute, restart the computer, or do this:\n\n1. End \"Taskbar System HUD\" in Task Manager.\n2. Open it again.");
 const WIDGET_CLASS: PCWSTR = w!("TaskbarSystemHud");
 const MENU_HEAT: usize = 20;
 const MENU_CPU_HEAT: usize = 30;
@@ -51,14 +52,14 @@ const MENU_HEAT_HELP: usize = 31;
 /// The part of the readme that says where the processor temperature can come from.
 const HEAT_HELP: PCWSTR = w!("https://github.com/GeodeForge/taskbar-system-hud#processor-temperature");
 const MENU_GRAPHS: usize = 8;
+const MENU_EARLY: usize = 41;
 const GRAPHS_NAME: PCWSTR = w!("Graphs");
 const MENU_PANEL: usize = 9;
 /// Posted to the meters' own thread by the icon by the clock and the panel: show the meters' menu.
 const MENU_ASKED: u32 = WM_APP + 7;
 const HEAT_NAME: PCWSTR = w!("Temperature");
-const LOOK_EVERY: u64 = 2;
-const GPU_RETRY: u64 = 60;
-const GPU_QUICK_TRIES: u32 = 60;
+/// How long after one look at the taskbar for free room the next one comes.
+const LOOK_EVERY: Duration = Duration::from_secs(2);
 const AMD_TRIES: u32 = 5;
 const OWN_KEY: PCWSTR = w!("Software\\Taskbar System HUD");
 
@@ -78,8 +79,48 @@ static EXPLORER_MESSAGE: AtomicU32 = AtomicU32::new(0);
 /// Whether the meters draw graphs where there is room; without them they take the short form.
 static GRAPHS: AtomicBool = AtomicBool::new(true);
 
+/// What the person chose, as it is saved. The settings window is a program of its own and knows only that.
+fn saved_unit() -> Unit {
+    Unit::from_saved(read_number(OWN_KEY, HEAT_NAME))
+}
+
+fn saved_modules() -> Modules {
+    Modules::from_saved(read_number(OWN_KEY, MODULES_NAME))
+}
+
 fn heat_unit() -> Unit {
     Unit::from_saved(Some(HEAT.load(Ordering::SeqCst) as u32))
+}
+
+/// The temperatures that the warnings go by: none while the meters show none.
+fn degrees(read: [Option<f64>; 2], unit: Unit) -> [Option<f64>; 2] {
+    read.map(|c| c.filter(|_| unit != Unit::Off))
+}
+
+/// This computer's processor temperature as the meters show it and warn of it, whichever source gave one: none with the
+/// CPU meter off, although Windows' own zone is read then too.
+fn own_cpu_heat(read: Option<f64>, meters: Modules, unit: Unit) -> Option<f64> {
+    read.filter(|_| unit != Unit::Off && meters.has(CPU))
+}
+
+/// Of what was read, only what the meters show: none of a meter that is off, and no temperatures where they are off.
+fn as_shown(mut n: crate::share::Now, meters: Modules, unit: Unit) -> crate::share::Now {
+    if !meters.has(CPU) {
+        (n.cpu, n.cpu_heat, n.processes) = (None, None, None);
+    }
+    if !meters.has(RAM) {
+        (n.ram, n.ram_used, n.ram_total) = (None, None, None);
+    }
+    if !meters.has(GPU) {
+        (n.gpu, n.gpu_used, n.gpu_total, n.gpu_heat, n.gpu_built_in) = (None, None, None, None, false);
+    }
+    if !meters.has(NET) {
+        (n.down, n.up, n.top) = (None, None, None);
+    }
+    if unit == Unit::Off {
+        (n.cpu_heat, n.gpu_heat, n.heat_off) = (None, None, true);
+    }
+    n
 }
 
 fn net_on() -> bool {
@@ -90,13 +131,20 @@ fn taskbar() -> Option<HWND> {
     unsafe { FindWindowW(w!("Shell_TrayWnd"), None).ok() }
 }
 
+/// The program's own key, or in a test of what is saved the test's own (trial.rs).
+fn key_here(key: PCWSTR) -> PCWSTR {
+    #[cfg(test)]
+    let key = trial::key(key);
+    key
+}
+
 fn read_number(key: PCWSTR, name: PCWSTR) -> Option<u32> {
     let mut value = 0u32;
     let mut size = 4u32;
     let read = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            key,
+            key_here(key),
             name,
             RRF_RT_REG_DWORD,
             None,
@@ -112,10 +160,16 @@ fn light_theme() -> bool {
 }
 
 fn save_number(name: PCWSTR, value: u32) -> bool {
+    #[cfg(test)]
+    trial::count();
+    #[cfg(test)]
+    if trial::refused() {
+        return false;
+    }
     unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
-            OWN_KEY,
+            key_here(OWN_KEY),
             name,
             REG_DWORD.0,
             Some(&value as *const u32 as *const _),
@@ -127,6 +181,9 @@ fn save_number(name: PCWSTR, value: u32) -> bool {
 
 /// Takes over what has been saved while the meters were running.
 fn take_choices() {
+    if lang::reload() {
+        panel::changed();
+    }
     choices::reload();
     let top_speed = choices::now().top_speed;
     if top_speed != speed::on() {
@@ -136,6 +193,10 @@ fn take_choices() {
 }
 
 pub fn tell_meters() {
+    // A test leaves the meters of the person at this computer alone.
+    if cfg!(test) {
+        return;
+    }
     unsafe {
         let Some(tray) = taskbar() else { return };
         if let Ok(running) = FindWindowExW(Some(tray), None, WIDGET_CLASS, None) {
@@ -144,10 +205,16 @@ pub fn tell_meters() {
     }
 }
 
+/// How far the graphs and bars have gone from the reading before to the newest. Where Windows lets nothing move they
+/// are at the newest as soon as it is there.
+fn glide(r: &Readings, moving: bool) -> f32 {
+    r.at.filter(|_| moving).map_or(1.0, |at| (at.elapsed().as_secs_f32() / SAMPLE.as_secs_f32()).clamp(0.0, 1.0))
+}
+
 unsafe fn say_not_saved() {
     MessageBoxW(
         None,
-        &HSTRING::from(lang::tr("Windows did not save that setting. Nothing was changed.")),
+        &HSTRING::from(lang::tr("Windows did not save that setting, so nothing was changed. Please try again.")),
         w!("Taskbar System HUD"),
         MB_ICONWARNING,
     );
@@ -279,55 +346,88 @@ fn taken_space(uia: &IUIAutomation) -> Option<Vec<Gap>> {
     }
 }
 
-fn sampler(shared: Arc<Mutex<Readings>>) {
+/// The free room on the taskbar, found by a thread of its own. The look asks Explorer and every window on the taskbar, and
+/// when one of them does not answer it takes half a minute and more. The readings never wait for it: until it is back, the
+/// room it found last still holds.
+struct Looks(Receiver<Vec<Gap>>);
+
+impl Looks {
+    /// `make` runs in the new thread, because what a look needs there belongs to that thread.
+    fn start<L: FnMut() -> Option<Vec<Gap>>>(every: Duration, make: impl FnOnce() -> L + Send + 'static) -> Looks {
+        let (tell, told) = channel();
+        std::thread::spawn(move || {
+            let mut look = make();
+            loop {
+                if look().is_some_and(|free| tell.send(free).is_err()) {
+                    return;
+                }
+                std::thread::sleep(every);
+            }
+        });
+        Looks(told)
+    }
+
+    /// What the last look found, if one has ended since this was asked before.
+    fn latest(&self) -> Option<Vec<Gap>> {
+        self.0.try_iter().last()
+    }
+}
+
+/// Looks at the taskbar itself.
+fn look_at_taskbar() -> impl FnMut() -> Option<Vec<Gap>> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut uia: Option<IUIAutomation> = None;
-    let mut gpu = None;
+    move || {
+        if uia.is_none() {
+            uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+        }
+        uia.as_ref().and_then(taken_space)
+    }
+}
+
+fn sampler(shared: Arc<Mutex<Readings>>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let looks = Looks::start(LOOK_EVERY, look_at_taskbar);
+    // What a driver answers is read aside, so that one that hangs leaves its own figure out and holds up nothing else.
+    let mut chip = sample::graphics_aside();
+    let mut chip_there = false;
+    let mut adapters = sample::net_aside();
     let mut cpu_before = sample::read_cpu();
-    let mut net_before = sample::read_net().map(|n| (n, Instant::now()));
+    let mut net_before = adapters.ask(()).flatten();
     let mut test_before = speed::state();
+    let mut learner = crate::rate::Learner::default();
     let mut tick = 0u64;
     let mut named = false;
     let mut logged = false;
-    let mut gpu_next = 0u64;
-    let mut gpu_tries = GPU_QUICK_TRIES;
-    let mut zones = Zones::open();
+    let mut zones = crate::heat::zones_aside(0);
     let mut wanted = helper::Wanted::new();
-    let mut amd = None;
-    let mut amd_next = 0;
-    let mut amd_tries = AMD_TRIES;
+    let mut power = crate::power::Power::aside();
+    let mut amd = amd::processor_aside(AMD_TRIES);
     // Which meters have shown a temperature, and whether each other computer has reported a GPU, since the start or
     // since its address changed: their room is kept from then on, so the bar does not jump when a reading is missed.
     let mut seen_heat = 0u128;
     let mut other_gpu = [false; remote::MOST];
-    // Whether each listed computer has answered since the meters started or its address changed, and the alerts' clock.
-    let mut answered = [false; remote::MOST];
+    // When each listed computer last answered, and the alerts' clock.
+    let mut heard = crate::warn::Heard::default();
     let mut quiet = [0u32; remote::MOST];
     let mut watch = crate::alert::Watch::open(0);
+    let mut board = crate::dismiss::Board::open(0);
+    let mut phone = crate::phone::Phone::start();
     let started = Instant::now();
     let mut other_address: [String; remote::MOST] = Default::default();
     let mut next = Instant::now();
     loop {
         let modules = modules();
         if !modules.has(GPU) {
-            if gpu.take().is_some() {
+            if std::mem::take(&mut chip_there) {
                 log::tell(log::Message::Gpu(None));
             }
             named = false;
-            gpu_next = tick;
-        } else if gpu.is_none() && tick >= gpu_next {
-            gpu = sample::Gpu::open();
-            // Windows can need some seconds before it has figures, above all just after sign-in.
-            gpu_next = tick + if gpu_tries > 0 { 1 } else { GPU_RETRY };
-            gpu_tries = gpu_tries.saturating_sub(1);
         }
-        if uia.is_none() {
-            uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
-        }
-        let looking = tick % LOOK_EVERY == 0;
-        let free = if looking { uia.as_ref().and_then(taken_space) } else { None };
         let now = Instant::now();
         next = (next + SAMPLE).max(now);
         std::thread::sleep(next - now);
@@ -336,7 +436,7 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
         let cpu = cpu_before.zip(cpu_now).and_then(|(a, b)| sample::cpu_percent(a, b));
         cpu_before = cpu_now;
         let ram = sample::read_ram();
-        let net_now = sample::read_net().map(|n| (n, Instant::now()));
+        let net_now = adapters.ask(()).flatten();
         let net = net_before
             .as_ref()
             .zip(net_now.as_ref())
@@ -345,61 +445,56 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
         let test_now = speed::state();
         let testing = test_now.0 || test_now != test_before;
         test_before = test_now;
-        let graphics = gpu.as_ref().and_then(|g| g.read());
         let logging = choices::now().log;
         named &= logging;
-        if logging && !named && graphics.is_some() {
-            log::tell(log::Message::Gpu(gpu.as_ref().and_then(|g| g.name())));
+        let (graphics, name) = chip.ask((modules.has(GPU), logging && !named)).unwrap_or_default();
+        // One that comes a little late may be from before the meter was turned off.
+        let graphics = graphics.filter(|_| modules.has(GPU));
+        chip_there |= graphics.is_some();
+        // What the computer draws, whichever meters are on. A card that is not read leaves it unknown.
+        let draw = power.ask((graphics.and_then(|g| g.watts), cpu)).flatten();
+        crate::more::change(|m| (m.power, m.stuck) = (draw, crate::aside::stuck()));
+        if let Some(name) = name.filter(|_| logging && !named && graphics.is_some()) {
+            log::tell(log::Message::Gpu(name));
             named = true;
-        }
-        if graphics.is_none() {
-            gpu = None;
         }
         let light = light_theme();
         let processes = sample::read_processes();
         let unit = heat_unit();
         let cpu_heat_shown = unit != Unit::Off && modules.has(CPU);
         wanted.set(cpu_heat_shown);
-        if cpu_heat_shown && amd.is_none() && amd_tries > 0 && tick >= amd_next {
-            amd = amd::Amd::open();
-            amd_next = tick + GPU_RETRY;
-            amd_tries = if amd.is_some() { AMD_TRIES } else { amd_tries - 1 };
-        }
-        let amd_heat = if cpu_heat_shown { amd.as_ref().and_then(|a| a.processor()) } else { None };
-        if cpu_heat_shown && amd.is_some() && amd_heat.is_none() {
-            amd = None;
-            amd_next = tick + GPU_RETRY;
-        }
-        let zone_heat = zones.as_mut().and_then(|z| z.read());
+        let amd_heat = amd.ask(cpu_heat_shown).flatten().filter(|_| cpu_heat_shown);
+        let zone_heat = zones.ask(()).flatten();
         // The surest source first. The zone that Windows reports may be another part's, so it comes last.
         let cpu_heat = helper::read()
             .or(amd_heat)
             .or_else(|| if cpu_heat_shown { afterburner::read() } else { None })
             .or(zone_heat);
         HEAT_KNOWN.store(cpu_heat.is_some(), Ordering::SeqCst);
+        let cpu_heat = own_cpu_heat(cpu_heat, modules, unit);
 
         // What another computer may read, if this one shares its meters (share.rs): only the meters turned on here, and
-        // temperatures only as the meters show them (review030 F8).
-        let ram_on = ram.filter(|_| modules.has(RAM));
-        let gpu_on = graphics.filter(|_| modules.has(GPU));
-        let net_shared = net.filter(|_| modules.has(NET) && !testing);
-        let shared_top = shared.lock().unwrap().net_top.filter(|_| modules.has(NET));
-        crate::share::set(crate::share::Now {
-            cpu: cpu.filter(|_| modules.has(CPU)),
-            cpu_heat: cpu_heat.filter(|_| cpu_heat_shown),
-            ram: ram_on.map(|m| m.percent()),
-            ram_used: ram_on.map(|m| m.used as f64),
-            ram_total: ram_on.map(|m| m.total as f64),
-            gpu: gpu_on.map(|g| g.load),
-            gpu_used: gpu_on.filter(|g| g.memory.total > 0).map(|g| g.memory.used as f64),
-            gpu_total: gpu_on.filter(|g| g.memory.total > 0).map(|g| g.memory.total as f64),
-            gpu_heat: gpu_on.and_then(|g| g.celsius).filter(|_| unit != Unit::Off),
-            gpu_built_in: gpu_on.is_some_and(|g| g.built_in),
+        // temperatures only as the meters show them.
+        let net_shared = net.filter(|_| !testing);
+        let shared_top = shared.lock().unwrap().net_top;
+        let read = crate::share::Now {
+            cpu,
+            cpu_heat,
+            ram: ram.map(|m| m.percent()),
+            ram_used: ram.map(|m| m.used as f64),
+            ram_total: ram.map(|m| m.total as f64),
+            gpu: graphics.map(|g| g.load),
+            gpu_used: graphics.filter(|g| g.memory.total > 0).map(|g| g.memory.used as f64),
+            gpu_total: graphics.filter(|g| g.memory.total > 0).map(|g| g.memory.total as f64),
+            gpu_heat: graphics.and_then(|g| g.celsius),
+            gpu_built_in: graphics.is_some_and(|g| g.built_in),
             down: net_shared.map(|n| n.0),
             up: net_shared.map(|n| n.1),
-            processes: processes.filter(|_| modules.has(CPU)).map(f64::from),
+            processes: processes.map(f64::from),
             top: shared_top,
-        });
+            heat_off: false,
+        };
+        crate::share::set(as_shown(read, modules, unit));
         let wanted_list = remote::saved();
         let drive_limits = crate::drives::saved_limits();
         let own_show = remote::own_show();
@@ -415,7 +510,7 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
             log::tell(log::Message::Second(log::Second {
                 at: dates::now(),
                 cpu: cpu.filter(|_| modules.has(CPU)),
-                cpu_heat: cpu_heat.filter(|_| cpu_heat_shown),
+                cpu_heat,
                 ram: ram.filter(|_| modules.has(RAM)).map(|m| m.percent()),
                 gpu: graphics.map(|g| g.load),
                 gpu_memory: graphics.filter(|g| g.memory.total > 0).map(|g| g.memory.percent()),
@@ -424,6 +519,7 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
                 net: net.filter(|_| modules.has(NET) && !testing),
                 top: top.filter(|_| modules.has(NET)),
                 processes: processes.filter(|_| modules.has(CPU)).map(f64::from),
+                power: draw,
                 other: std::array::from_fn(|k| {
                     let o = others[k].as_ref();
                     log::Other {
@@ -435,6 +531,7 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
                         down: o.and_then(|o| o.down),
                         up: o.and_then(|o| o.up),
                         processes: o.and_then(|o| o.processes),
+                        power: o.and_then(|o| o.more.power),
                     }
                 }),
             }));
@@ -464,18 +561,25 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
             me.net_detail = net;
             me.cpu_heat = cpu_heat.and_then(|c| show(c, None));
             me.gpu_heat = graphics.and_then(|g| show(g.celsius?, g.limit));
+            me.celsius = degrees([cpu_heat, graphics.and_then(|g| g.celsius)], unit);
         }
-        if !testing {
-            if let (Some(top), Some((down, _))) = (s.net_top, net) {
-                s.net_top = Some(top.max(down));
-            }
+        // Asked while the readings are not held, since it looks through the computer's connections.
+        let top_now = s.net_top;
+        drop(s);
+        let faster = learner.look(top_now, net.map(|n| n.0).filter(|_| !testing), speed::near);
+        if let Some(top) = faster {
+            speed::learn(top);
+        }
+        let mut s = shared.lock().unwrap();
+        if faster.is_some() {
+            s.net_top = faster;
         }
         if !speed::on() || !net_on() {
             s.net_top = None;
         }
         s.light = light;
         s.processes = processes;
-        if let Some(free) = free {
+        if let Some(free) = looks.latest() {
             s.gaps = free;
         }
         s.spot = remote::spot();
@@ -489,7 +593,6 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
                 other_address[k] = wanted.address.clone();
                 seen_heat &= !(1 << remote::first_meter(k) | 1 << (remote::first_meter(k) + 2));
                 other_gpu[k] = false;
-                answered[k] = false;
                 quiet[k] = 0;
                 s.computers[k + 1] = Default::default();
             }
@@ -511,14 +614,14 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
             c.host = other.map(|o| o.host.clone()).or_else(|| c.host.clone().filter(|_| address_wanted));
             c.cpu_heat = other.and_then(|o| show(o.cpu_heat?, None));
             c.gpu_heat = other.and_then(|o| show(o.gpu_heat?, None));
+            c.celsius = degrees([other.and_then(|o| o.cpu_heat), other.and_then(|o| o.gpu_heat)], unit);
             // The drives are kept while it is silent, so a notice can still say how full one was. The rest would be old
-            // figures beside no figures (review040w 9).
+            // figures beside no figures.
             c.more = other.map(|o| o.more.clone()).unwrap_or_default();
             if let Some(o) = other {
                 c.drives = o.drives.clone();
             }
             c.drives.limits = crate::drives::limits_of(&drive_limits, &wanted.address);
-            answered[k] |= other.is_some();
             quiet[k] = if other.is_some() { 0 } else { quiet[k].saturating_add(1) };
             if address_wanted {
                 let bits = remote::bits(k) | if other_gpu[k] { remote::gpu_bit(k) } else { 0 };
@@ -551,33 +654,53 @@ fn sampler(shared: Arc<Mutex<Readings>>) {
         s.computers[0].drives = crate::drives::latest();
         s.computers[0].more = crate::more::latest();
         // Notices of trouble, and what the triangles stand for (alert.rs).
-        let silent: Vec<bool> = (0..remote::MOST)
-            .map(|k| answered[k] && others[k].is_none() && remote::parse(&wanted_list[k].address).is_some())
+        let asked: Vec<_> = (0..remote::MOST)
+            .map(|k| {
+                let address = Some(wanted_list[k].address.trim().to_string()).filter(|a| remote::parse(a).is_some());
+                (address, others[k].as_ref().map(|o| o.more.battery))
+            })
             .collect();
+        let silent = heard.look(started.elapsed().as_secs(), &asked);
         let mut trouble: Vec<Vec<String>> = vec![Vec::new(); s.computers.len()];
+        let (warnings, unwarned);
         {
             let facts = crate::alert::facts(&s.computers, &silent);
-            let causes = crate::alert::causes(&facts);
+            let mut causes = crate::alert::causes(&facts);
             let clock = started.elapsed().as_secs();
-            // What a computer that gives no readings had is neither there nor over.
+            // What a computer that gives no readings had is neither there nor over, nor what one cannot tell before sign-in.
             let away: Vec<u64> = (0..remote::MOST)
                 .filter(|k| others[*k].is_none() && remote::parse(&wanted_list[*k].address).is_some())
                 .map(|k| crate::alert::owner(&wanted_list[k].address))
                 .collect();
+            let away = crate::alert::not_known(away, &facts);
+            // The panel's lines, and what the person dismissed there. They stand while the notices are off, too.
+            board.well(&crate::alert::well(&facts));
+            board.look(clock, &facts[0].rules, &crate::dismiss::take_asked(), &mut causes, &away);
+            warnings = board.warnings(clock, &causes, &facts);
+            unwarned = crate::dismiss::unwarned(&facts, &warnings);
+            board.keep();
             let seen = crate::alert::take_seen();
             if crate::alert::on() {
-                let say = |c: &crate::alert::Cause| crate::alert::say(c, facts.get(c.place()));
-                crate::alert::tell(watch.check(clock, &causes, &away).iter().map(|h| say(&h.cause)).collect());
-                for cause in &watch.standing(clock, &causes, seen) {
-                    trouble[cause.place()].push(say(cause));
+                let say = |h: &crate::alert::Held| crate::alert::say(h, facts.get(h.cause.place()));
+                crate::alert::tell(watch.check(clock, &causes, &away).iter().map(say).collect());
+                for h in &watch.standing(clock, &causes, seen) {
+                    trouble[h.cause.place()].push(say(h));
                 }
             } else {
                 watch.forget();
             }
             watch.keep(clock);
+            if tick % 5 == 0 {
+                phone.look(facts, &away, &board);
+            }
         }
-        for (c, trouble) in s.computers.iter_mut().zip(trouble) {
-            c.trouble = trouble;
+        if tick % crate::book::EVERY == 0 {
+            let listed = |k: usize| remote::parse(&wanted_list[k].address).map(|_| others[k].is_some());
+            let top = s.net_top.filter(|_| speed::on());
+            log::tell(log::Message::Diary(dates::now(), Box::new(crate::book::seen(&s.computers, &silent, &listed, (unit != Unit::Off).then(|| [CPU, GPU].map(|m| modules.has(m))), top))));
+        }
+        for (((c, trouble), warnings), unwarned) in s.computers.iter_mut().zip(trouble).zip(warnings).zip(unwarned) {
+            (c.trouble, c.warnings, c.unwarned) = (trouble, warnings, unwarned);
         }
         s.seq += 1;
         s.at = Some(next);
@@ -623,7 +746,7 @@ unsafe fn show_menu() {
             // that asks for administrator rights, so its copy opens the page with the service's own small program.
             let missing = unit != Unit::Off && shown.has(CPU) && !HEAT_KNOWN.load(Ordering::SeqCst);
             let line = if helper_added && !store::packaged() {
-                Some((MENU_CPU_HEAT, texts!("Remove the Intel temperature service (Windows asks for approval)")))
+                Some((MENU_CPU_HEAT, texts!("Remove the CPU temperature service (Windows asks for approval)")))
             } else if missing && !store::packaged() && helper::offered() {
                 Some((MENU_CPU_HEAT, texts!("Get the CPU temperature (Windows asks for approval)")))
             } else if missing {
@@ -646,29 +769,41 @@ unsafe fn show_menu() {
         let top_check = if top { MF_CHECKED } else { MF_UNCHECKED };
         let has_net = if net_on() { MF_ENABLED } else { MF_GRAYED };
         let measure = if top { has_net } else { MF_GRAYED };
-        let show_top = lang::fill("Show top speed on Net (downloads 50 MB {0})", &[&choices::every_text(choices::now().every)]);
+        let show_top = lang::fill("Show top speed on the Net meter (checked {0})", &[&choices::every_text(choices::now().every)]);
         let _ = AppendMenuW(menu, MF_STRING | top_check | has_net, MENU_TOP_SPEED, &HSTRING::from(show_top));
-        let _ = AppendMenuW(menu, MF_STRING | measure, MENU_MEASURE, &HSTRING::from(lang::tr("Measure top speed now (uses 50 MB of data)")));
+        let _ = AppendMenuW(menu, MF_STRING | measure, MENU_MEASURE, &HSTRING::from(lang::tr("Check the top speed now (uses up to 150 MB of data)")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        // Whether sharing works, so that a wrong address is not found out only on the other computer (review030 F7).
+        // Whether sharing works, so that a wrong address is not found out only on the other computer.
         let sharing = match crate::share::status() {
             serve::Status::Listening(address) => Some(lang::fill("Sharing these meters at {0}", &[&address])),
             serve::Status::Cannot(address, why) => Some(crate::share::problem_text(&address.to_string(), &why)),
             serve::Status::Off => None,
         };
+        let shared_at = match crate::share::status() {
+            serve::Status::Listening(address) => Some(address),
+            _ => None,
+        };
+        let early = early::line(shared_at);
+        let more = sharing.is_some() || early.is_some();
         if let Some(text) = sharing {
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(text));
+        }
+        if let Some((text, ticked)) = early {
+            let check = if ticked { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | check, MENU_EARLY, &HSTRING::from(text));
+        }
+        if more {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         }
         let _ = AppendMenuW(menu, MF_STRING, MENU_PANEL, &HSTRING::from(lang::tr("Show all computers")));
         let _ = AppendMenuW(menu, MF_STRING, MENU_LOGS, &HSTRING::from(lang::tr("Show logs")));
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &HSTRING::from(lang::tr("Settings")));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING | check, MENU_STARTUP, &HSTRING::from(lang::tr("Start with Windows")));
+        let _ = AppendMenuW(menu, MF_STRING | check, MENU_STARTUP, &HSTRING::from(lang::tr("Start when I sign in")));
         let news_check = if news::on() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | news_check, MENU_NEWS, &HSTRING::from(lang::tr("Tell me when there is a new version")));
         if !store::packaged() && !setup::is_installed() {
-            let _ = AppendMenuW(menu, MF_STRING, MENU_INSTALL, &HSTRING::from(lang::tr("Install and start with Windows")));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_INSTALL, &HSTRING::from(lang::tr("Install and start when I sign in")));
         }
         let _ = AppendMenuW(menu, MF_STRING, MENU_CLOSE, &HSTRING::from(lang::tr("Close the meters")));
         let mut at = POINT::default();
@@ -698,6 +833,7 @@ unsafe fn show_menu() {
                 }
             }
             MENU_CPU_HEAT => helper::ask_windows(!helper_added),
+            MENU_EARLY => early::chosen(shared_at, early::Off::of(modules(), heat_unit() != Unit::Off)),
             MENU_HEAT_HELP => {
                 ShellExecuteW(None, w!("open"), HEAT_HELP, None, None, SW_SHOWNORMAL);
             }
@@ -721,7 +857,9 @@ unsafe fn show_menu() {
                 }
             }
             MENU_PANEL => {
-                let _ = PostMessageW(None, panel::OPEN, WPARAM(0), LPARAM(0));
+                // Enter is still down when it chose the line.
+                let enter = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 as i32) < 0;
+                let _ = PostMessageW(None, panel::OPEN, WPARAM(panel::menu_asks(enter)), LPARAM(0));
             }
             MENU_LOGS => open_window(viewer::CLASS, viewer::ASK),
             MENU_SETTINGS => open_window(settings::CLASS, settings::ASK),
@@ -912,8 +1050,7 @@ impl Widget {
             return true;
         }
         let Some(p) = self.painter.as_mut() else { return true };
-        let glide = self.readings.at.map_or(1.0, |at| at.elapsed().as_secs_f32() / SAMPLE.as_secs_f32());
-        p.draw(&self.readings, self.want, self.layout, fresh, glide.clamp(0.0, 1.0));
+        p.draw(&self.readings, self.want, self.layout, fresh, glide(&self.readings, paint::animations_on()));
         let _ = p.present(self.hwnd);
         if fresh && !IsWindowVisible(self.hwnd).as_bool() {
             let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
@@ -1024,7 +1161,7 @@ fn main() {
         }
         return;
     }
-    if !store::packaged() && (helper::run_if_asked() || matches!(setup::begin(), setup::Next::Finished)) {
+    if !store::packaged() && (helper::run_if_asked() || early::run_if_asked() || matches!(setup::begin(), setup::Next::Finished)) {
         return;
     }
     unsafe {
@@ -1033,7 +1170,7 @@ fn main() {
             // The download and the copy from the Store may both start at sign-in. Nobody asked for the menu then.
             if !store::started_at_sign_in() && !setup::just_opened() && !open_running_menu() {
                 // The other copy holds the place but has no meters on the taskbar: the person is told, rather than
-                // nothing happening (the owner's report from a computer that needed a restart, 2026-12-22).
+                // nothing happening (seen on a computer that needed a restart).
                 MessageBoxW(None, &HSTRING::from(lang::tr(NO_METERS)), w!("Taskbar System HUD"), MB_ICONWARNING | MB_SETFOREGROUND);
             }
             return;
@@ -1073,14 +1210,14 @@ fn main() {
         let for_sampler = shared.clone();
         std::thread::spawn(move || sampler(for_sampler));
         speed::set_on(choices::now().top_speed);
-        MODULES.store(Modules::from_saved(read_number(OWN_KEY, MODULES_NAME)).0 as u32, Ordering::SeqCst);
-        HEAT.store(Unit::from_saved(read_number(OWN_KEY, HEAT_NAME)) as u8, Ordering::SeqCst);
+        MODULES.store(saved_modules().0 as u32, Ordering::SeqCst);
+        HEAT.store(saved_unit() as u8, Ordering::SeqCst);
         GRAPHS.store(read_number(OWN_KEY, GRAPHS_NAME) != Some(0), Ordering::SeqCst);
         speed::start(shared.clone());
 
         SetTimer(None, 0, FRAME_MS, None);
         let mut widget: Option<Widget> = None;
-        let mut panel = panel::Panel::create();
+        let mut panel = panel::Panel::create(shared.clone());
         let mut tray = panel::Tray::create();
         if let Some(t) = tray.as_ref() {
             EXPLORER_MESSAGE.store(t.restarted_message(), Ordering::SeqCst);
@@ -1089,12 +1226,12 @@ fn main() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == panel::OPEN && msg.hwnd.is_invalid() {
-                if msg.wParam.0 == panel::NOTICE_CLICK && news::clicked() {
+                if msg.wParam.0 == panel::NOTICE_CLICK && news::clicked(|| open_window(settings::CLASS, settings::ASK)) {
                     continue;
                 }
                 let r = shared.lock().unwrap().clone();
                 // Above the icon when it was clicked, else above the meters, or above the icon while they are hidden.
-                let from_icon = msg.wParam.0 == panel::ICON_CLICK || msg.wParam.0 == panel::NOTICE_CLICK;
+                let (by_key, from_icon) = panel::how(msg.wParam.0);
                 let by_icon = || tray.as_ref().and_then(|t| t.place());
                 let by_meters = || {
                     let w = widget.as_ref().filter(|w| IsWindowVisible(w.hwnd).as_bool())?;
@@ -1112,7 +1249,9 @@ fn main() {
                     // What stands in the rows in view is on show there, so the triangles stop for it, also when the
                     // click closes a panel that was kept open.
                     let was_open = p.shown();
-                    if !(msg.wParam.0 == panel::NOTICE_CLICK && was_open) {
+                    if by_key {
+                        p.by_key(&r, near);
+                    } else if !(msg.wParam.0 == panel::NOTICE_CLICK && was_open) {
                         p.toggle(&r, near, msg.wParam.0 == panel::ICON_CLICK);
                     }
                     if was_open || p.shown() {
@@ -1126,26 +1265,13 @@ fn main() {
                 continue;
             }
             if msg.message == WM_TIMER && msg.hwnd.is_invalid() {
-                let seq = shared.lock().unwrap().seq;
                 if let Some(t) = tray.as_mut() {
-                    if EXPLORER_AGAIN.swap(false, Ordering::SeqCst) {
-                        t.again(&shared.lock().unwrap());
-                    }
+                    t.follow(&shared, &mut tray_seq, EXPLORER_AGAIN.swap(false, Ordering::SeqCst));
                     news::next(std::time::Instant::now(), |text, warning| t.notify(text, warning));
-                    if seq != tray_seq {
-                        tray_seq = seq;
-                        let r = shared.lock().unwrap();
-                        // The icon stays by the clock whether or not the meters are on the taskbar.
-                        t.set(true, &r);
-                        t.update(&r);
-                    } else {
-                        t.pulse(&shared);
-                    }
                 }
                 if let Some(p) = panel.as_mut().filter(|p| p.shown()) {
                     let r = shared.lock().unwrap().clone();
-                    let glide = r.at.map_or(1.0, |at| at.elapsed().as_secs_f32() / SAMPLE.as_secs_f32());
-                    p.refresh(&r, glide.clamp(0.0, 1.0));
+                    p.refresh(&r, glide(&r, paint::animations_on()));
                 }
                 if widget.is_none() {
                     widget = Widget::create();
@@ -1203,6 +1329,61 @@ impl Theirs {
 mod tests {
     use super::*;
 
+    /// Seen once: a window on the taskbar did not answer, each look took 38 seconds, and the readings waited for it.
+    #[test]
+    fn a_look_that_hangs_holds_nothing_up() {
+        let room = |to| vec![Gap { from: 0, to, beside_tray: true, before_start: false }];
+        let (go_on, hangs) = channel::<()>();
+        let looks = Looks::start(Duration::from_millis(1), move || {
+            let mut count = 0;
+            move || {
+                count += 1;
+                match count {
+                    1 => Some(room(100)),
+                    // One that finds nothing out changes nothing.
+                    2 => None,
+                    3 => {
+                        let _ = hangs.recv();
+                        Some(room(200))
+                    }
+                    _ => {
+                        std::thread::sleep(Duration::from_secs(60));
+                        None
+                    }
+                }
+            }
+        });
+        let soon = || (0..500).find_map(|_| looks.latest().or_else(|| { std::thread::sleep(Duration::from_millis(10)); None }));
+        assert_eq!(soon().map(|g| g[0].to), Some(100));
+        let began = Instant::now();
+        for _ in 0..50 {
+            assert!(looks.latest().is_none());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "asked for while a look hangs, it answers at once");
+        go_on.send(()).unwrap();
+        assert_eq!(soon().map(|g| g[0].to), Some(200), "the look goes on once the taskbar answers again");
+    }
+
+    /// docs/read-with-other-tools.md promises that a meter that is off leaves its figures out at /now, and so with the temperatures.
+    #[test]
+    fn what_is_switched_off_is_not_shared() {
+        use crate::share::Now;
+        let one = Some(1.0);
+        #[rustfmt::skip]
+        let all = Now {
+            cpu: one, cpu_heat: one, ram: one, ram_used: one, ram_total: one, gpu: one, gpu_used: one, gpu_total: one, gpu_heat: one, gpu_built_in: true,
+            down: one, up: one, processes: one, top: one, heat_off: false,
+        };
+        let without = |meter| as_shown(all, Modules::ALL.toggled(meter).unwrap(), Unit::Celsius);
+        assert_eq!(as_shown(all, Modules::ALL, Unit::Fahrenheit), all);
+        assert_eq!(without(CPU), Now { cpu: None, cpu_heat: None, processes: None, ..all });
+        assert_eq!(without(RAM), Now { ram: None, ram_used: None, ram_total: None, ..all });
+        assert_eq!(without(GPU), Now { gpu: None, gpu_used: None, gpu_total: None, gpu_heat: None, gpu_built_in: false, ..all });
+        assert_eq!(without(NET), Now { down: None, up: None, top: None, ..all });
+        assert_eq!(as_shown(all, Modules::ALL, Unit::Off), Now { cpu_heat: None, gpu_heat: None, heat_off: true, ..all });
+    }
+
     /// Windows closes a program this way to update it, to sign out and to shut down. A question alone closes nothing.
     #[test]
     fn the_meters_close_when_windows_ends_them() {
@@ -1227,6 +1408,16 @@ mod tests {
             assert_eq!((here.bar, here.panel), (bits(0) | bits(1), 0));
             assert_eq!(gone, Theirs { bar: bits(1), small: 0, mini: bits(1), panel: bits(0) });
         }
+    }
+
+    /// The zone that Windows reports is read whatever the meters are, and with the CPU meter off it is not
+    /// shown and not warned of, as the Warnings window says.
+    #[test]
+    fn a_zone_warns_only_with_the_cpu_meter_on() {
+        let without = Modules::ALL.toggled(CPU).unwrap();
+        let read = |meters, unit| own_cpu_heat(Some(96.0), meters, unit);
+        assert_eq!([read(Modules::ALL, Unit::Celsius), read(Modules::ALL, Unit::Off)], [Some(96.0), None]);
+        assert_eq!([read(without, Unit::Celsius), read(without, Unit::Fahrenheit), read(without, Unit::Off)], [None; 3]);
     }
 
     #[test]

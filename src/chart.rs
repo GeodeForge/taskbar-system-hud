@@ -6,9 +6,11 @@ use crate::heat::Unit;
 use crate::lang::{self, fill, tr};
 use crate::look::{Palette, Rgb};
 use crate::pack::*;
+use crate::power::{From, Ways};
 use crate::sample::fmt_rate;
 use crate::shelf::{Shelf, View, WIDE_STEP};
 use crate::span::{marks, Marks, Span};
+use std::cell::Cell;
 use windows::core::{s, w, Interface, GUID, HRESULT, HSTRING, PCSTR};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -19,16 +21,24 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows_numerics::Vector2;
 
-pub const METERS: [&str; 5] = ["CPU", "RAM", "GPU", "Net", texts!("Temperature")];
+pub const METERS: [&str; 6] = ["CPU", "RAM", "GPU", "Net", texts!("Temperature"), texts!("Power")];
+const POWER: usize = 5;
+/// In the power graph where there is nothing to draw.
+const NO_WATTS: &str = texts!("There is no power reading here. The processor or a separate graphics card does not report its power, this is a virtual machine, or the log is from before version 1.2.0.");
 
 const LEFT: f32 = 66.0;
 const RIGHT: f32 = 16.0;
 const TOP_ROW: f32 = 28.0;
 const HEAD: f32 = 26.0;
 const UNDER: f32 = 10.0;
+/// A line of words under a graph's heading, and the least height that the graph keeps beside it.
+const SAID: f32 = 17.0;
+const SAID_BESIDE: f32 = 40.0;
 const AXIS: f32 = 26.0;
 /// The least height a graph keeps under its heading while stretches are picked.
 const GRAPH_LEAST: f32 = HEAD + UNDER + 16.0;
+/// What each graph takes with its heading where the window is too low for all of them and scrolls.
+const GRAPH_SCROLLED: f32 = HEAD + UNDER + 40.0;
 const BAND: f32 = 0.24;
 const MOST_CHANGES: usize = 12;
 
@@ -37,6 +47,7 @@ enum Scale {
     Percent,
     Rate { most: f64 },
     Heat { most: f64 },
+    Watts { most: f64 },
 }
 
 impl Scale {
@@ -48,6 +59,7 @@ impl Scale {
             // Doubling after doubling, so that a trickle and a full line both show.
             Scale::Rate { most } => (1.0 + v / 1024.0).ln() / (1.0 + most / 1024.0).ln(),
             Scale::Heat { most } => (v - Scale::COOLEST) / (most - Scale::COOLEST),
+            Scale::Watts { most } => v / most,
         };
         share.clamp(0.0, 1.0) as f32
     }
@@ -60,6 +72,12 @@ impl Scale {
                 .filter(|v| *v <= most)
                 .map(|v| (v, if v == 0.0 { "0".into() } else { fmt_rate(v).replace(".0 ", " ") }))
                 .collect(),
+            Scale::Watts { most } => {
+                // Two to five marks at 1, 2 or 5 of some size.
+                let size = 10f64.powf((most / 2.0).log10().floor());
+                let step = [5.0, 2.0, 1.0].into_iter().map(|s| s * size).find(|s| s * 2.0 <= most).unwrap_or(size);
+                (0..=5).map(|i| i as f64 * step).filter(|v| *v <= most).map(|v| (v, format!("{v} W"))).collect()
+            }
             Scale::Heat { most } => (1..=10)
                 .map(|i| i as f64 * 20.0)
                 .filter(|v| *v <= most)
@@ -94,16 +112,17 @@ const GPU_LINES: [Line; 2] = [line(GPU, Some(GPU_MOST), 0, texts!("load")), line
 const NET_LINES: [Line; 3] =
     [line(DOWN, Some(DOWN_MOST), 0, texts!("down")), line(UP, Some(UP_MOST), 1, texts!("up")), line(TOP, None, 2, texts!("top speed"))];
 const HEAT_LINES: [Line; 2] = [line(CPU_HEAT, None, 0, "CPU"), line(GPU_HEAT, None, 1, "GPU")];
+const POWER_LINES: [Line; 1] = [line(WATTS, None, 0, texts!("average"))];
 
 fn lines_of(meter: usize) -> &'static [Line] {
-    [&CPU_LINES[..], &RAM_LINES, &GPU_LINES, &NET_LINES, &HEAT_LINES][meter]
+    [&CPU_LINES[..], &RAM_LINES, &GPU_LINES, &NET_LINES, &HEAT_LINES, &POWER_LINES][meter]
 }
 
 /// With several computers ticked, each computer's lines in a graph: the first solid, a second dashed. The top speed and
 /// the shades of highest values are left out, so that the computers can be told apart. Each computer's count of
 /// processes is its dashed line in the CPU graph, all on one scale.
 fn lines_of_many(meter: usize) -> &'static [Line] {
-    [&CPU_LINES[..], &RAM_LINES, &GPU_LINES, &NET_LINES[..2], &HEAT_LINES][meter]
+    [&CPU_LINES[..], &RAM_LINES, &GPU_LINES, &NET_LINES[..2], &HEAT_LINES, &POWER_LINES][meter]
 }
 
 /// More colours for the computers, after the window's three. Each is at least 3 to 1 against the graphs' paper in light
@@ -125,7 +144,7 @@ pub fn view_name(view: &View) -> String {
 }
 
 fn about(meter: usize) -> Option<About> {
-    [Some(About::Cpu), Some(About::Ram), Some(About::Gpu), Some(About::Net), None][meter]
+    [Some(About::Cpu), Some(About::Ram), Some(About::Gpu), Some(About::Net), None, None][meter]
 }
 
 fn decode(column: usize, v: u8) -> f64 {
@@ -133,6 +152,7 @@ fn decode(column: usize, v: u8) -> f64 {
         DOWN..=TOP => to_rate(v),
         CPU_HEAT | GPU_HEAT => v as f64,
         PROCESSES => to_count(v),
+        WATTS => to_watts(v),
         _ => to_percent(v),
     }
 }
@@ -195,6 +215,30 @@ fn points(shelf: &View, span: Span, width: f32, line: &Line) -> Vec<Vec<Point>> 
     pieces
 }
 
+/// In which ways the watts of a stretch were made, for all the computers shown: a note holds until the next one, and each
+/// day begins with one. It counts only where there are watts, since it holds on while there are none.
+fn ways(shelf: &Shelf, span: Span) -> Ways {
+    let mut ways = Ways::default();
+    for view in &shelf.views {
+        for day in day_of(span.from as i64)..=day_of(span.to as i64) {
+            let (Some(notes), Some(sheet)) = (view.notes.get(&day), view.sheet(day, true)) else { continue };
+            let start = (day * DAY_SECONDS) as f64;
+            let power: Vec<&Note> = notes.iter().filter(|n| n.about == About::Power).collect();
+            let at = |row: i64| start + (row * STEP) as f64;
+            for (i, note) in power.iter().enumerate() {
+                let until = power.get(i + 1).map_or(at(ROWS as i64), |n| at(n.row as i64)).min(span.to);
+                let from = at(note.row as i64).max(span.from);
+                let place = |at: f64| (at - start) / sheet.step as f64;
+                let here = |i: usize| (place(from).floor() as usize..place(until).ceil() as usize).contains(&i);
+                if from < until && sheet.rows.iter().enumerate().any(|(i, r)| r.is_some_and(|r| r[WATTS] != NONE) && here(i)) {
+                    ways.add(From::from_word(&note.text));
+                }
+            }
+        }
+    }
+    ways
+}
+
 /// Whether single rows, and not only five-minute averages, can be told apart.
 pub fn near(span: Span, width: f32) -> bool {
     span.long() / (width.max(1.0) as f64) < WIDE_STEP as f64
@@ -203,6 +247,12 @@ pub fn near(span: Span, width: f32) -> bool {
 fn nearest(pieces: &[Vec<Point>], at: f64, reach: f64) -> Option<Point> {
     let all = pieces.iter().flatten();
     all.min_by(|a, b| (a.at - at).abs().total_cmp(&(b.at - at).abs())).filter(|p| (p.at - at).abs() <= reach).copied()
+}
+
+/// The last reading in view, for a heading, which has no time beside it: none where it is from before a gap. The log and the
+/// window are up to half a minute behind.
+fn at_the_edge(pieces: &[Vec<Point>], to: f64, now: f64, reach: f64) -> Option<Point> {
+    pieces.iter().flatten().rfind(|p| p.at <= to).filter(|p| to.min(now) - p.at <= reach.max(60.0)).copied()
 }
 
 pub struct Scene<'a> {
@@ -233,6 +283,10 @@ pub struct Chart {
     /// For a computer's second line, when several are ticked.
     dashes: Option<ID2D1StrokeStyle>,
     paint: Option<Paint>,
+    /// How far the graphs are scrolled down, where the window is too low for all of them.
+    pub down: Cell<f32>,
+    /// How high all of it was when it was last drawn, or nothing where the window had room for it.
+    pub full: Cell<f32>,
 }
 
 type Make = unsafe extern "system" fn(i32, *const GUID, *const std::ffi::c_void, *mut *mut std::ffi::c_void) -> HRESULT;
@@ -241,6 +295,15 @@ type MakeWriter = unsafe extern "system" fn(i32, *const GUID, *mut *mut std::ffi
 /// Looked up by name, so that the meters themselves never load the drawing libraries.
 unsafe fn entry(library: windows::core::PCWSTR, name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
     GetProcAddress(LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?, name)
+}
+
+/// How much of the height each of the graphs gets below `top`, and how high all of it is. In a window without room for the
+/// least of each, all of it is higher than the window, which then scrolls: no graph is ever left out.
+fn share(h: f32, top: f32, graphs: usize) -> (f32, f32) {
+    let n = graphs.max(1) as f32;
+    let each = (h - AXIS - top) / n;
+    // A hair less is a sum that was rounded.
+    if each >= GRAPH_LEAST - 0.01 { (each, h) } else { (GRAPH_SCROLLED, top + n * GRAPH_SCROLLED + AXIS) }
 }
 
 /// The part of a window that belongs to the graphs, from the left and right edge of the lines.
@@ -280,7 +343,7 @@ impl Chart {
             text.SetTrimming(&trim, &dots).ok()?;
             let dashed = D2D1_STROKE_STYLE_PROPERTIES { dashStyle: D2D1_DASH_STYLE_DASH, ..Default::default() };
             let dashes = factory.CreateStrokeStyle(&dashed, None).ok();
-            Some(Chart { factory, writer, text, bold, dashes, paint: None })
+            Some(Chart { factory, writer, text, bold, dashes, paint: None, down: Cell::new(0.0), full: Cell::new(0.0) })
         }
     }
 
@@ -360,12 +423,52 @@ impl Chart {
         size.widthIncludingTrailingWhitespace
     }
 
+    /// How wide the longest line of a text is that breaks its lines at `most`. A little is added, so that no line breaks
+    /// anew when the text gets just this width.
+    unsafe fn block(&self, text: &str, most: f32) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let _ = self.text.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let mut size = DWRITE_TEXT_METRICS::default();
+        let layout = self.writer.CreateTextLayout(&wide, &self.text, most.max(1.0), 100.0);
+        match layout.and_then(|l| l.GetMetrics(&mut size)) {
+            Ok(()) => (size.width.ceil() + 1.0).min(most),
+            Err(_) => most,
+        }
+    }
+
+    /// How high a text is that breaks its lines at `most`, as the format now has them broken.
+    unsafe fn high(&self, text: &str, most: f32) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut size = DWRITE_TEXT_METRICS::default();
+        // Lines beyond the height asked for would not be counted.
+        let layout = self.writer.CreateTextLayout(&wide, &self.text, most.max(1.0), 10_000.0);
+        let _ = layout.and_then(|l| l.GetMetrics(&mut size));
+        size.height.ceil()
+    }
+
+    /// Keeps how high all of it is, and gives how far it is scrolled down, which is never past its end.
+    fn scrolled(&self, h: f32, full: f32) -> f32 {
+        self.full.set(if full > h { full } else { 0.0 });
+        self.down.set(self.down.get().min(full - h).max(0.0));
+        self.down.get()
+    }
+
     unsafe fn scene(&self, scene: &Scene, w: f32, h: f32) -> Option<String> {
         let p = &scene.palette;
         if let Some(message) = scene.message {
             // A message may be longer than the window is wide, above all in German or French.
             let _ = self.text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            self.write(message, &self.text, (20.0, 0.0, w - 20.0, h), 1, p.soft);
+            let full = self.high(message, w - 40.0).max(h);
+            let down = self.scrolled(h, full);
+            let place = (20.0, -down, w - 20.0, full - down);
+            // The numbers of steps stand under each other: several lines are one block, and the block is in the middle.
+            if message.contains('\n') {
+                let wide = self.block(message, place.2 - place.0);
+                let from = (w - wide) / 2.0;
+                self.write(message, &self.text, (from, place.1, from + wide, place.3), 0, p.soft);
+            } else {
+                self.write(message, &self.text, place, 1, p.soft);
+            }
             let _ = self.text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             return Some(message.to_string());
         }
@@ -373,13 +476,46 @@ impl Chart {
         let span = scene.span;
         let x_of = |t: f64| left + ((t - span.from) / span.long()) as f32 * (right - left);
         let range = range_text(span);
-        self.write(&range, &self.bold, (left, 0.0, right, TOP_ROW), 0, p.ink);
+        let wide = right - left;
+        // Days in view that could not be read are gaps like those of a computer that was off, so a line says so.
+        let left_out = scene.shelf.left_out(day_of(span.from as i64), day_of(span.to as i64)).then(|| tr(crate::report::LEFT_OUT));
+        let left_out_rows = left_out.map_or(0, |t| ((self.width(t, &self.text) / wide.max(1.0)).ceil() as usize).clamp(1, 3));
+        let begin = TOP_ROW + if left_out_rows == 0 { 0.0 } else { left_out_rows as f32 * 18.0 + 6.0 };
+        let meters: Vec<usize> = (0..METERS.len()).filter(|m| scene.shown >> m & 1 == 1).collect();
+        let bottom = h - AXIS;
+        let target = &self.paint.as_ref()?.target;
+        // The totals of what is picked go in a strip under the dates, in as many columns as fit.
+        let summary = if scene.picked.is_empty() {
+            Vec::new()
+        } else {
+            crate::summary::summary(scene.shelf, scene.picked, near(span, right - left), scene.unit, scene.shown)
+        };
+        // The first line, in bold, has a row of its own across the width, and wraps if it must; the others go in up
+        // to three columns. The graphs keep room enough to be read: lines that do not fit are left to the
+        // screen-reader text, which has them all.
+        let (first, rest) = summary.split_first().map_or((None, &[][..]), |(f, r)| (Some(f), r));
+        let first_rows = first.map_or(0, |f| ((self.width(f, &self.bold) / wide.max(1.0)).ceil() as usize).clamp(1, 3));
+        let column = rest.iter().map(|l| self.width(l, &self.text)).fold(0.0, f32::max) + 28.0;
+        let columns = ((wide / column) as usize).clamp(1, 3);
+        let room = bottom - begin - 8.0 - meters.len() as f32 * GRAPH_LEAST;
+        let fit = ((room / 18.0).floor() as usize).saturating_sub(first_rows);
+        let rows = rest.len().div_ceil(columns).min(fit);
+        let shown = rows * columns;
+        let top_row = begin + if summary.is_empty() { 0.0 } else { (first_rows + rows) as f32 * 18.0 + 8.0 };
+        let (tall, full) = share(h, top_row, meters.len());
+        let down = self.scrolled(h, full);
+        let (first_row, begin, top_row) = (-down, begin - down, top_row - down);
+        // Scrolled, the graphs go under the dates at the foot, which stay where they are.
+        if full > h {
+            target.PushAxisAlignedClip(&rect((0.0, 0.0, w, bottom)), D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        self.write(&range, &self.bold, (left, first_row, right, first_row + TOP_ROW), 0, p.ink);
         // How to pick a stretch, while nothing is picked; and with several computers ticked, that their lines can lie
         // on
         // top of one another. The note comes
         // first, and each is shown only where there is room beside the dates.
-        let hint = tr("Shift and drag to pick a stretch, with Ctrl to add more. Esc clears.");
-        let overlap = tr("Each computer has its own colour, and their lines can lie on top of one another.");
+        let hint = tr("Hold Shift and drag to select a period, with Ctrl to add more. Esc clears it.");
+        let overlap = tr("Each computer has its own colour, and the lines can overlap.");
         let mut said: Vec<&str> = Vec::new();
         if scene.shelf.views.len() > 1 {
             said.push(overlap);
@@ -392,66 +528,63 @@ impl Chart {
             said.pop();
         }
         if !said.is_empty() {
-            self.write(&said.join("   "), &self.text, (left, 0.0, right, TOP_ROW), 2, p.soft);
+            self.write(&said.join("   "), &self.text, (left, first_row, right, first_row + TOP_ROW), 2, p.soft);
         }
 
-        let meters: Vec<usize> = (0..METERS.len()).filter(|m| scene.shown >> m & 1 == 1).collect();
-        let bottom = h - AXIS;
-        // The totals of what is picked go in a strip under the dates, in as many columns as fit.
-        let summary = if scene.picked.is_empty() {
-            Vec::new()
-        } else {
-            crate::summary::summary(scene.shelf, scene.picked, near(span, right - left), scene.unit, scene.shown)
-        };
-        // The first line, in bold, has a row of its own across the width, and wraps if it must; the others go in up
-        // to three columns. The graphs keep room enough to be read: lines that do not fit are left to the
-        // screen-reader text, which has them all.
-        let wide = right - left;
-        let (first, rest) = summary.split_first().map_or((None, &[][..]), |(f, r)| (Some(f), r));
-        let first_rows = first.map_or(0, |f| ((self.width(f, &self.bold) / wide.max(1.0)).ceil() as usize).clamp(1, 3));
-        let column = rest.iter().map(|l| self.width(l, &self.text)).fold(0.0, f32::max) + 28.0;
-        let columns = ((wide / column) as usize).clamp(1, 3);
-        let room = bottom - TOP_ROW - 8.0 - meters.len() as f32 * GRAPH_LEAST;
-        let fit = ((room / 18.0).floor() as usize).saturating_sub(first_rows);
-        let rows = rest.len().div_ceil(columns).min(fit);
-        let shown = rows * columns;
-        let top_row = TOP_ROW + if summary.is_empty() { 0.0 } else { (first_rows + rows) as f32 * 18.0 + 8.0 };
+        if let Some(text) = left_out {
+            let _ = self.text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            self.write(text, &self.text, (left, first_row + TOP_ROW, right, begin - 6.0), 0, p.ink);
+            let _ = self.text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
         if let Some(first) = first {
             let _ = self.bold.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            self.write(first, &self.bold, (left, TOP_ROW, right, TOP_ROW + first_rows as f32 * 18.0), 0, p.ink);
+            self.write(first, &self.bold, (left, begin, right, begin + first_rows as f32 * 18.0), 0, p.ink);
             let _ = self.bold.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             // Some totals left out for want of room: say how to see them, where there is room beside the first line.
-            let more = tr("More totals fit in a taller window or with fewer graphs.");
+            let more = tr("To see more totals, make the window taller or show fewer graphs.");
             if shown < rest.len() && self.width(first, &self.bold) + self.width(more, &self.text) + 40.0 < wide {
-                self.write(more, &self.text, (left, TOP_ROW, right, TOP_ROW + 18.0), 2, p.soft);
+                self.write(more, &self.text, (left, begin, right, begin + 18.0), 2, p.soft);
             }
         }
         for (i, line) in rest.iter().enumerate().take(shown) {
             let x = left + (i / rows.max(1)) as f32 * column;
-            let y = TOP_ROW + (first_rows + i % rows.max(1)) as f32 * 18.0;
+            let y = begin + (first_rows + i % rows.max(1)) as f32 * 18.0;
             self.write(line, &self.text, (x, y, (x + column).min(right), y + 18.0), 0, p.ink);
         }
-        let tall = (bottom - top_row) / meters.len().max(1) as f32;
         let (kind, times) = marks(span, ((right - left) / 84.0) as usize, clock::offset);
         let mut said = Vec::new();
         let mut areas = Vec::new();
         for (i, meter) in meters.iter().enumerate() {
             let top = top_row + i as f32 * tall;
-            let area = (left, top + HEAD, right, top + tall - UNDER);
-            if area.3 - area.1 < 8.0 {
-                continue;
-            }
+            // How the watts were made goes under the heading of the power, where the graph has room for it.
+            let note = if *meter == POWER { ways(scene.shelf, span).sentence().map_or("", tr) } else { "" };
+            let rows = ((self.width(note, &self.text) / wide.max(1.0)).ceil()).min(2.0);
+            let said_rows = if note.is_empty() || tall - HEAD - UNDER - rows * SAID < SAID_BESIDE { 0.0 } else { rows };
+            let area = (left, top + HEAD + said_rows * SAID, right, top + tall - UNDER);
             self.fill(area, p.paper, 1.0);
             areas.push(area);
             for t in &times {
                 let x = x_of(*t as f64).round() + 0.5;
                 self.rule((x, area.1), (x, area.3), p.grid, 1.0);
             }
-            said.push(self.meter(scene, *meter, area, &x_of));
+            let mut words = self.meter(scene, *meter, area, top, &x_of);
+            if said_rows > 0.0 {
+                let _ = self.text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                self.write(note, &self.text, (left, top + HEAD - 3.0, right, area.1 - 3.0), 0, p.soft);
+                let _ = self.text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            }
+            if !note.is_empty() {
+                words = words + ". " + note.trim_end_matches(['.', '\u{3002}']);
+            }
+            said.push(words);
             if let Some(at) = scene.cursor {
                 let x = x_of(at).round() + 0.5;
                 self.rule((x, area.1), (x, area.3), p.soft, 1.0);
             }
+        }
+        self.picked(scene, &areas, &x_of);
+        if full > h {
+            target.PopAxisAlignedClip();
         }
         for t in &times {
             let text = match kind {
@@ -464,16 +597,18 @@ impl Chart {
             let x = x_of(*t as f64);
             self.write(&text, &self.text, (x - 60.0, bottom, x + 60.0, h - 2.0), 1, p.soft);
         }
-        self.picked(scene, &areas, &x_of);
         let mut when = range_text(span) + ". ";
         if let Some(at) = scene.cursor {
             let x = x_of(at).round() + 0.5;
             when = format!("{}, {}", clock::day_and_year(at as i64), clock::time(at as i64, true));
             let half = self.width(&when, &self.text) / 2.0 + 8.0;
-            let middle = x.clamp(half, (w - half).max(half));
+            let middle = crate::within(x, half, w - half);
             self.fill((middle - half, bottom + 2.0, middle + half, h - 2.0), p.ink, 1.0);
             self.write(&when, &self.text, (middle - half, bottom + 2.0, middle + half, h - 2.0), 1, p.page);
             when.push_str(". ");
+        }
+        if let Some(text) = left_out {
+            when = when + text + " ";
         }
         Some(when + &said.join(". ") + &summary.iter().map(|l| format!(". {l}")).collect::<String>())
     }
@@ -498,6 +633,7 @@ impl Chart {
         scene: &Scene,
         meter: usize,
         area: (f32, f32, f32, f32),
+        head: f32,
         x_of: &dyn Fn(f64) -> f32,
     ) -> String {
         let p = &scene.palette;
@@ -510,6 +646,7 @@ impl Chart {
         let scale = match meter {
             3 => Scale::Rate { most: (highest * 1.2).max(2_097_152.0) },
             4 => Scale::Heat { most: (highest + 5.0).max(100.0) },
+            POWER => Scale::Watts { most: (highest * 1.15).max(10.0) },
             _ => Scale::Percent,
         };
         let y_of = |v: f64| bottom - 1.0 - scale.share(v) * (bottom - top - 3.0);
@@ -567,7 +704,22 @@ impl Chart {
                 self.write(&text, &self.text, (x, top + 2.0, right - 6.0, top + 19.0), 0, p.soft);
             }
         }
-        self.head(scene, meter, &traces, &all, unit, area)
+        if meter == POWER && all.iter().all(Vec::is_empty) {
+            let _ = self.text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            // In a graph too low for all of it, it begins at the top.
+            let high = self.high(tr(NO_WATTS), right - left - 16.0);
+            let under = if high > bottom - top { top + high } else { bottom };
+            let clip = self.ink(p.soft, 1.0).filter(|_| under > bottom).map(|i| i.0);
+            if let Some(target) = clip {
+                target.PushAxisAlignedClip(&rect(area), D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            self.write(tr(NO_WATTS), &self.text, (left + 8.0, top, right - 8.0, under), 1, p.soft);
+            if let Some(target) = clip {
+                target.PopAxisAlignedClip();
+            }
+            let _ = self.text.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        self.head(scene, meter, &traces, &all, unit, (left, head, right, head + HEAD))
     }
 
     /// A thin mark wherever another connection took over.
@@ -643,12 +795,12 @@ impl Chart {
         area: (f32, f32, f32, f32),
     ) -> String {
         let p = &scene.palette;
-        let (left, right) = (area.0, area.2);
-        let (top, under) = (area.1 - HEAD, area.1);
+        let (left, top, right, under) = area;
         let write = |column: usize, v: f64| match column {
             DOWN..=TOP => fmt_rate(v),
             CPU_HEAT | GPU_HEAT => unit.write(v).unwrap_or_default(),
             PROCESSES => format!("{v:.0}"),
+            WATTS => crate::power::watts(v),
             _ => format!("{v:.0}%"),
         };
         let many = scene.shelf.views.len() > 1;
@@ -659,7 +811,7 @@ impl Chart {
         for (trace, pieces) in traces.iter().zip(all) {
             let at = match scene.cursor {
                 Some(at) => nearest(pieces, at, (each * 1.5).max(row as f64)),
-                None => pieces.iter().flatten().rfind(|p| p.at <= scene.span.to).copied(),
+                None => at_the_edge(pieces, scene.span.to, crate::dates::now() as f64, (each * 1.5).max(row as f64 * 3.0)),
             };
             let label = if many && !trace.dashed { view_name(trace.view) } else { tr(trace.line.label).to_string() };
             let Some(at) = at else {
@@ -683,6 +835,18 @@ impl Chart {
             let note = view.note(about_at, a).or_else(|| view.note(latest as i64, a))?;
             // The log keeps the connection's words in English; they are shown in the window's language.
             Some(if a == About::Net { lang::connection(note) } else { note.to_string() })
+        });
+        // The power's own words: what was used in all that is in view, as far as it was logged.
+        let detail = detail.or_else(|| {
+            let view = scene.shelf.views.first().filter(|_| meter == POWER && !many)?;
+            let t = crate::summary::totals(view, &[scene.span], near(scene.span, right - left));
+            let used = crate::power::energy(t.energy()?);
+            // Another computer may have run on while this one did not log it.
+            let away = || view.who.is_some().then(|| t.energy_of(scene.span.to.min(crate::dates::now() as f64) - scene.span.from)).flatten();
+            Some(match t.energy_time().or_else(away) {
+                Some(with) => fill("about {0} used in the {1} with a power reading", &[&used, &crate::summary::long(with)]),
+                None => fill("about {0} used in the period shown", &[&used]),
+            })
         });
         let detail = detail.as_deref();
         let title = tr(METERS[meter]);
@@ -792,7 +956,7 @@ fn rect(r: (f32, f32, f32, f32)) -> D2D_RECT_F {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::shelf::Sheet;
     use std::sync::Arc;
@@ -830,6 +994,68 @@ mod tests {
         let peak = nearest(&found, 1004.0, 10.0).unwrap();
         assert_eq!((peak.at, peak.most), (1005.0, 100.0));
         assert_eq!(nearest(&points(&shelf(), span, 400.0, &RAM_LINES[0]), 1004.0, 10.0), None);
+    }
+
+    /// The sentence under the power graph tells of what is in view, and of nothing that is not.
+    #[test]
+    fn the_power_graph_says_how_what_is_in_view_was_made() {
+        let note = |row, text: &str| Note { row, about: About::Power, text: text.into() };
+        let mut shelf = Shelf::default();
+        shelf.views.push(View::default());
+        let watts = |rows: &[std::ops::Range<usize>]| {
+            let row = |i: usize| {
+                let mut row = [NONE; OWN_COLUMNS];
+                row[CPU] = 20;
+                if rows.iter().any(|r| r.contains(&i)) {
+                    row[WATTS] = from_watts(20.0);
+                }
+                row
+            };
+            std::sync::Arc::new(Sheet::close((0..ROWS).map(|i| Some(row(i))).collect()))
+        };
+        shelf.views[0].close.insert(0, watts(&[0..5500, 8000..8001]));
+        shelf.views[0].notes.insert(0, vec![note(0, "chips"), note(4000, "whole"), note(5000, "chips")]);
+        let of = |shelf: &Shelf, a: i64, b: i64| ways(shelf, Span { from: (a * STEP) as f64, to: (b * STEP) as f64 }).word();
+        assert_eq!([of(&shelf, 0, 3000), of(&shelf, 4100, 4900), of(&shelf, 3000, 4100), of(&shelf, 0, 8000)], [Some("chips"), Some("whole"), Some("mixed"), Some("mixed")]);
+        assert_eq!(of(&shelf, 9000, 9100), None);
+        // Plugged in at 5500, or with a card that gives no figure, there are no watts, and nothing is said of how they were made.
+        assert_eq!([of(&shelf, 5500, 8000), of(&shelf, 5500, 8001)], [None, Some("chips")]);
+        // Nor on the next day, which begins with the last note again.
+        shelf.views[0].close.insert(1, watts(&[]));
+        shelf.views[0].notes.insert(1, vec![note(0, "chips")]);
+        assert_eq!(of(&shelf, 8640, 9000), None);
+        shelf.views.push(View { who: Some("pi".into()), ..View::default() });
+        shelf.views[1].notes.insert(0, vec![note(0, "load")]);
+        shelf.views[1].close.insert(0, watts(&[0..10]));
+        assert_eq!(of(&shelf, 0, 3000), Some("mixed"));
+    }
+
+    /// Each of those sentences fits the two lines it gets, in every language and in the narrowest window. Measured in the
+    /// window's own letters, which are a little larger than the graph's.
+    #[test]
+    fn how_the_watts_were_made_fits_two_lines() {
+        use crate::lang::Lang;
+        let wide = 420 - 16 - (LEFT + RIGHT) as i32;
+        for language in Lang::ALL {
+            let look = crate::look::Look::new_in(96, language);
+            let line = unsafe { look.measure(false, "Ag", None).1 };
+            for ways in (1..16).map(Ways) {
+                let text = language.tr(ways.sentence().unwrap());
+                let high = unsafe { look.measure(false, text, Some(wide)).1 };
+                assert!(high <= 2 * line, "{language:?}: {} lines for {text}", high / line);
+            }
+        }
+    }
+
+    /// A computer that went quiet hours ago has no reading of now in the heading.
+    #[test]
+    fn a_heading_gives_no_old_reading() {
+        let point = |at: f64| Point { at, mean: at, most: at };
+        let pieces = vec![vec![point(100.0), point(110.0)], vec![point(5000.0)]];
+        let at = |to: f64, now: f64, reach: f64| at_the_edge(&pieces, to, now, reach).map(|p| p.at);
+        assert_eq!((at(5030.0, 9e9, 30.0), at(86_400.0, 5040.0, 30.0)), (Some(5000.0), Some(5000.0)), "the right edge can lie ahead of now");
+        assert_eq!((at(86_400.0, 77_000.0, 30.0), at(4000.0, 9e9, 30.0)), (None, None));
+        assert_eq!(at(5800.0, 9e9, 900.0), Some(5000.0), "far out a row stands for five minutes");
     }
 
     #[test]
@@ -882,11 +1108,211 @@ mod tests {
 
     #[test]
     fn scales_run_from_the_bottom_to_the_top() {
-        for scale in [Scale::Percent, Scale::Rate { most: 1e9 }, Scale::Heat { most: 100.0 }] {
+        for scale in [Scale::Percent, Scale::Rate { most: 1e9 }, Scale::Heat { most: 100.0 }, Scale::Watts { most: 10.0 }, Scale::Watts { most: 71.0 }, Scale::Watts { most: 2400.0 }] {
             let shares: Vec<f32> = scale.ticks(Unit::Celsius).iter().map(|t| scale.share(t.0)).collect();
             assert_eq!(shares[0], 0.0);
+            assert!((2..=8).contains(&shares.len()), "{scale:?}");
             assert!(shares.windows(2).all(|s| s[0] < s[1]) && shares.iter().all(|s| *s <= 1.0), "{shares:?}");
         }
+    }
+
+    /// Draws into memory, on a sheet of that many dots at that many to the inch. Gives the dots, 0xRRGGBB each.
+    pub fn drawn(w: i32, h: i32, dpi: u32, palette: &Palette, draw: impl FnOnce(&Chart, f32, f32)) -> Vec<u32> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Gdi::*;
+        unsafe {
+            let mut chart = Chart::new().unwrap();
+            let dc = CreateCompatibleDC(None);
+            let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &BITMAPINFO { bmiHeader: head, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let before = SelectObject(dc, bitmap.into());
+            let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE };
+            let of_target = D2D1_RENDER_TARGET_PROPERTIES { r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE, pixelFormat: format, dpiX: dpi as f32, dpiY: dpi as f32, ..Default::default() };
+            let surface = chart.factory.CreateDCRenderTarget(&of_target).unwrap();
+            surface.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h }).unwrap();
+            let target: ID2D1RenderTarget = surface.cast().unwrap();
+            let brush = target.CreateSolidColorBrush(&color((0, 0, 0), 1.0), None).unwrap();
+            chart.paint = Some(Paint { surface: None, target: target.clone(), brush });
+            target.BeginDraw();
+            target.Clear(Some(&color(palette.page, 1.0)));
+            draw(&chart, w as f32 * 96.0 / dpi as f32, h as f32 * 96.0 / dpi as f32);
+            target.EndDraw(None, None).unwrap();
+            let _ = GdiFlush();
+            let dots = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).iter().map(|v| v & 0xffffff).collect();
+            SelectObject(dc, before);
+            let _ = (DeleteObject(bitmap.into()), DeleteDC(dc));
+            dots
+        }
+    }
+
+    /// The graphs that are ticked, of a log without a reading, scrolled down so far. Gives the dots, how far down that was and
+    /// how high all of it is.
+    fn graphs(shown: u8, (w, h): (i32, i32), dpi: u32, down: f32) -> (Vec<u32>, f32, f32) {
+        let mut shelf = Shelf::default();
+        shelf.views.push(View::default());
+        let palette = Palette::plain(false);
+        let scene = Scene { shelf: &shelf, span: Span { from: 0.0, to: 86_400.0 }, shown, cursor: None, unit: Unit::Celsius, palette, message: None, picked: &[] };
+        let mut at = (0.0, 0.0);
+        let dots = drawn(w, h, dpi, &palette, |chart, w, h| unsafe {
+            chart.down.set(down);
+            let said = chart.scene(&scene, w, h).unwrap();
+            assert_eq!(METERS.iter().filter(|m| said.contains(&format!("{} :", tr(m)))).count(), shown.count_ones() as usize, "{said}");
+            at = (chart.down.get(), if chart.full.get() > 0.0 { chart.full.get() } else { h });
+        });
+        (dots, at.0, at.1)
+    }
+
+    /// At every height and scale each ticked graph is there, at once or by scrolling, and high enough to be read; and wherever
+    /// the graphs are scrolled to, something of them is in view.
+    #[test]
+    fn no_height_leaves_a_graph_out() {
+        for graphs in 1..=6 {
+            for h in 40..1200 {
+                for top in [TOP_ROW, TOP_ROW + 24.0, TOP_ROW + 60.0, TOP_ROW + 122.0] {
+                    let (each, full) = share(h as f32, top, graphs);
+                    assert!(each - HEAD - UNDER > 15.9, "{graphs} graphs in {h}: {each} each");
+                    assert!((top + graphs as f32 * each + AXIS - full).abs() < 0.1 && full >= h as f32);
+                }
+            }
+        }
+        let page = Palette::plain(false).page;
+        let page = (page.0 as u32) << 16 | (page.1 as u32) << 8 | page.2 as u32;
+        for dpi in [96u32, 120, 144, 192, 336] {
+            let px = |v: f32| (v * dpi as f32 / 96.0).round() as usize;
+            for (h, shown) in [(47, 63), (65, 63), (103, 63), (177, 63), (177, 1), (222, 63), (222, 15), (259, 63), (313, 63), (365, 63), (366, 63), (419, 63), (600, 63)] {
+                let (w, h) = (px(404.0), px(h as f32));
+                // The graphs' right edge, dot by dot from the top of all of it to its end: paper, or page between two graphs.
+                let (mut column, mut down): (Vec<bool>, f32) = (Vec::new(), 0.0);
+                loop {
+                    let (dots, at, full) = graphs(shown, (w as i32, h as i32), dpi, down);
+                    let part: Vec<bool> = (0..h - px(AXIS)).map(|y| dots[y * w + w - px(RIGHT) - 3] != page).collect();
+                    let words = dots[..(h - px(AXIS)) * w].iter().any(|d| *d != page);
+                    assert!(words, "nothing in view: {h} dots at {dpi}, {at} down");
+                    let from = px(at).min(column.len());
+                    column.truncate(from);
+                    column.extend(part);
+                    if at + h as f32 * 96.0 / dpi as f32 >= full - 0.5 {
+                        break;
+                    }
+                    assert!(at >= down - 0.01);
+                    // By whole dots, as the scroll bar goes.
+                    down = (px(at) + h - px(AXIS) - px(8.0)) as f32 * 96.0 / dpi as f32;
+                }
+                // A line of a graph's grid can look like the page; what lies above each graph is far higher.
+                let runs: Vec<usize> = column[px(TOP_ROW)..].split(|paper| *paper).map(<[bool]>::len).filter(|page| *page > px(20.0)).collect();
+                assert!(column.iter().rev().take(px(20.0)).any(|paper| *paper), "the last one is drawn");
+                assert_eq!(runs.len(), shown.count_ones() as usize, "{h} dots at {dpi}: {runs:?}");
+            }
+        }
+    }
+
+    /// Scrolled past the end, or in a window that was made higher, the graphs end at the dates; a message that is longer than the
+    /// window scrolls as well.
+    #[test]
+    fn scrolling_ends_with_the_last_graph() {
+        let (_, at, full) = graphs(63, (404, 177), 96, 9e9);
+        assert_eq!((at, full), (full - 177.0, TOP_ROW + 6.0 * GRAPH_SCROLLED + AXIS));
+        assert_eq!(graphs(63, (404, 400), 96, 9e9).1, 0.0);
+        let (shelf, palette) = (Shelf::default(), Palette::plain(false));
+        let text = "Some words. ".repeat(60);
+        let scene = Scene { shelf: &shelf, span: Span { from: 0.0, to: 1.0 }, shown: 63, cursor: None, unit: Unit::Celsius, palette, message: Some(&text), picked: &[] };
+        drawn(404, 60, 96, &palette, |chart, w, h| unsafe {
+            chart.scene(&scene, w, h);
+            assert!(chart.full.get() > 150.0 && chart.down.get() == 0.0, "{} high", chart.full.get());
+        });
+    }
+
+    /// In the lowest power graph there still are words where there are no readings.
+    #[test]
+    fn the_lowest_power_graph_says_why_it_is_empty() {
+        let (dots, _, full) = graphs(63, (700, 366), 96, 0.0);
+        assert_eq!(full, 366.0, "all in view, each as low as it gets");
+        let ink = |y: usize| dots[y * 700 + 80..y * 700 + 680].iter().filter(|d| (**d & 255) < 150).count();
+        let top = (TOP_ROW + 5.0 * GRAPH_LEAST + HEAD) as usize;
+        assert!((top..top + 16).map(ink).sum::<usize>() > 200);
+    }
+
+    /// What stands in place of the graphs, as `drawn` gives it.
+    fn message(text: &str, w: i32, h: i32, dpi: u32) -> Vec<u32> {
+        let (shelf, palette) = (Shelf::default(), Palette::plain(false));
+        let scene = Scene { shelf: &shelf, span: Span { from: 0.0, to: 1.0 }, shown: 31, cursor: None, unit: Unit::Celsius, palette, message: Some(text), picked: &[] };
+        drawn(w, h, dpi, &palette, |chart, w, h| unsafe {
+            assert_eq!(chart.scene(&scene, w, h).as_deref(), Some(text));
+        })
+    }
+
+    /// Where the ink of each line of a picture begins and ends, from the top.
+    fn lines(dots: &[u32], w: i32) -> Vec<(i32, i32)> {
+        // The edge of a place between two dots changes the paper by a shade that nobody sees; ink is darker by far.
+        let ink = |d: &u32| (*d & 255) + 24 < (dots[0] & 255);
+        let mut all: Vec<Option<(i32, i32)>> = vec![None];
+        for row in dots.chunks(w as usize) {
+            let here = row.iter().position(ink).map(|first| (first as i32, row.iter().rposition(ink).unwrap() as i32));
+            match (here, all.last_mut().unwrap()) {
+                (Some(i), Some(line)) => *line = (line.0.min(i.0), line.1.max(i.1)),
+                (Some(i), last) => *last = Some(i),
+                (None, Some(_)) => all.push(None),
+                (None, None) => {}
+            }
+        }
+        all.into_iter().flatten().collect()
+    }
+
+    /// The numbered lines for a log that was never started begin under each other, and the block is in the middle, in every
+    /// language, from 100 to 200 percent, in a wide window and in the narrowest, where a longer text may break its lines. A
+    /// message of one line is drawn in the middle, as it always was.
+    #[test]
+    fn the_steps_of_an_empty_log_begin_under_each_other() {
+        use crate::lang::{self, Lang};
+        for language in Lang::ALL {
+            lang::kept::WINDOWS.set(Some(language));
+            lang::reload();
+            let steps = crate::viewer::empty_log();
+            assert_eq!(steps.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).count(), 3, "{language:?}");
+            for dpi in [96, 120, 144, 168, 192] {
+                let px = |v: i32| v * dpi as i32 / 96;
+                for (wide, narrowest) in [(700, false), (404, true)] {
+                    let (w, h) = (px(wide), px(160));
+                    let found = lines(&message(steps, w, h, dpi), w);
+                    let at = format!("{language:?}, {dpi} to the inch, {wide} wide: {found:?}");
+                    // The empty line has no ink. A dot over a letter can stand apart from it, so there may be more.
+                    assert!(found.len() >= 4, "{at}");
+                    let (left, right) = (found.iter().map(|l| l.0).min().unwrap(), found.iter().map(|l| l.1).max().unwrap());
+                    assert!(left >= px(20) - 1 && right <= w - px(20) + 1, "{at}");
+                    if !narrowest {
+                        assert_eq!(found.len(), 4, "{at}");
+                        assert!(found.iter().all(|l| l.0 - left <= px(3)), "{at}");
+                    }
+                    // A Chinese or Japanese full stop has half a letter of empty room after it.
+                    assert!((left + right - w).abs() <= px(14), "not in the middle: {at}");
+                }
+            }
+            let one = lang::tr("Reading the log.");
+            let (w, h) = (700, 100);
+            let p = Palette::plain(false);
+            let before = drawn(w, h, 96, &p, |chart, w, h| unsafe { chart.write(one, &chart.text, (20.0, 0.0, w - 20.0, h), 1, p.soft) });
+            assert!(message(one, w, h, 96) == before, "{language:?}");
+        }
+    }
+
+    /// The same text to be looked at, one language above the other, drawn in memory only: no window is made.
+    /// EMPTY_LOG_PICTURE names the .ppm file, EMPTY_LOG_WIDE the width at 100 percent, HUD_PICTURE_DPI the scale.
+    #[test]
+    #[ignore = "writes a picture of the message for a log that was never started; set EMPTY_LOG_PICTURE"]
+    fn empty_log_picture() {
+        use crate::lang::{self, Lang};
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
+        let dpi = number("HUD_PICTURE_DPI").unwrap_or(96);
+        let px = |v: u32| (v * dpi / 96) as i32;
+        let (w, h) = (px(number("EMPTY_LOG_WIDE").unwrap_or(1104)), px(200));
+        let mut file = format!("P6 {w} {} 255\n", h * Lang::ALL.len() as i32).into_bytes();
+        for language in Lang::ALL {
+            lang::kept::WINDOWS.set(Some(language));
+            lang::reload();
+            file.extend(message(crate::viewer::empty_log(), w, h, dpi).iter().flat_map(|v| [(v >> 16) as u8, (v >> 8) as u8, *v as u8]));
+        }
+        std::fs::write(std::env::var("EMPTY_LOG_PICTURE").unwrap(), file).unwrap();
     }
 
     /// PICTURE names the file, VIEW the hours to show, the width and the height, and DARK the colours. LOGS may name
@@ -902,11 +1328,11 @@ mod tests {
         let (w, h) = (view[1] as i32, view[2] as i32);
         let to = crate::dates::now() as f64 - view.get(3).unwrap_or(&0.0) * 3600.0;
         let span = Span { from: to - view[0] * 3600.0, to };
-        let loader = Loader::start(std::env::var("LOGS").map(std::path::PathBuf::from).unwrap_or_else(|_| crate::log::folder().unwrap()), || {});
+        let loader = Loader::start(|| std::env::var("LOGS").map_or_else(|_| crate::log::places().unwrap(), |l| crate::log::Places::only(l.into())), || {});
         let (from, until) = (day_of(span.from as i64), day_of(to as i64));
         // LOG_OTHER names other computers to show, split by commas; "-" is this one.
         let who = std::env::var("LOG_OTHER").map_or(vec![None], |o| o.split(',').map(|n| (n != "-").then(|| n.to_string())).collect());
-        loader.wish(Wish { archive: true, from, to: until, close: near(span, w as f32), who });
+        loader.wish(Wish { from, to: until, close: near(span, w as f32), who });
         std::thread::sleep(std::time::Duration::from_secs(4));
         let mut palette = Palette::plain(std::env::var("DARK").is_ok());
         palette.accent = palette.series[0];
@@ -939,7 +1365,7 @@ mod tests {
                 (Some(a), Some(b)) => vec![Span { from: span.from + a * span.long(), to: span.from + b * span.long() }],
                 _ => Vec::new(),
             };
-            let scene = Scene { shelf: &shelf, span, shown: 0b11111, cursor, unit: Unit::Celsius, palette, message: None, picked: &picked };
+            let scene = Scene { shelf: &shelf, span, shown: 0b111111, cursor, unit: Unit::Celsius, palette, message: None, picked: &picked };
             target.BeginDraw();
             target.Clear(Some(&color(palette.page, 1.0)));
             let began = std::time::Instant::now();

@@ -1,6 +1,8 @@
+use crate::aside::Aside;
 use crate::counters::Counters;
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::time::Instant;
 use windows::core::{s, w};
 use windows::Win32::Foundation::{FILETIME, HMODULE};
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
@@ -92,6 +94,15 @@ pub struct NetBytes(pub Vec<(u64, u64, u64)>);
 
 /// Visits every network adapter that is real, not made by software, and connected.
 pub fn each_adapter(mut visit: impl FnMut(&MIB_IF_ROW2)) -> Option<()> {
+    each_connected(|r, real| {
+        if real {
+            visit(r);
+        }
+    })
+}
+
+/// Visits every connected network adapter, and says of each whether it is real or made by software, as a VPN's is.
+pub fn each_connected(mut visit: impl FnMut(&MIB_IF_ROW2, bool)) -> Option<()> {
     let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
     unsafe {
         if GetIfTable2(&mut table).is_err() || table.is_null() {
@@ -101,8 +112,8 @@ pub fn each_adapter(mut visit: impl FnMut(&MIB_IF_ROW2)) -> Option<()> {
         for r in rows {
             let flags = r.InterfaceAndOperStatusFlags._bitfield;
             let (hardware, filter) = (flags & 1 != 0, flags & 2 != 0);
-            if hardware && !filter && r.OperStatus == IfOperStatusUp {
-                visit(r);
+            if !filter && r.OperStatus == IfOperStatusUp {
+                visit(r, hardware);
             }
         }
         FreeMibTable(table as *const c_void);
@@ -114,6 +125,11 @@ pub fn read_net() -> Option<NetBytes> {
     let mut each = NetBytes::default();
     each_adapter(|r| each.0.push((unsafe { r.InterfaceLuid.Value }, r.InOctets, r.OutOctets)))?;
     Some(each)
+}
+
+/// The same with the moment, read aside: the figures come from each adapter's driver.
+pub fn net_aside() -> Aside<(), Option<(NetBytes, Instant)>> {
+    Aside::each_second(|| |()| read_net().map(|n| (n, Instant::now())))
 }
 
 /// Bytes a second from two readings. Only adapters connected at both count: one that has just come back (a cable
@@ -141,6 +157,8 @@ type ByIndexFn = unsafe extern "C" fn(u32, *mut Device) -> i32;
 type UtilizationFn = unsafe extern "C" fn(Device, *mut Utilization) -> i32;
 type TemperatureFn = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
 type LimitFn = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
+type CountFn = unsafe extern "C" fn(*mut u32) -> i32;
+type PowerFn = unsafe extern "C" fn(Device, *mut u32) -> i32;
 type NameFn = unsafe extern "C" fn(Device, *mut u8, u32) -> i32;
 type MemoryFn = unsafe extern "C" fn(Device, *mut NvMemory) -> i32;
 
@@ -169,6 +187,9 @@ pub struct Graphics {
     pub limit: Option<f64>,
     /// Graphics built into the processor, whose heat is the processor's own.
     pub built_in: bool,
+    /// What all the NVIDIA chips here draw together, in watts, if each says so. Another maker's is asked for apart (see
+    /// power_read.rs).
+    pub watts: Option<f64>,
 }
 
 pub fn read_processes() -> Option<u32> {
@@ -203,6 +224,39 @@ impl Gpu {
     }
 }
 
+/// The figures of the graphics chip, and its name when that is asked for.
+pub type Chip = (Option<Graphics>, Option<Option<String>>);
+
+/// The graphics chip, read aside, because its driver can hang. Asked with whether its meter is on, and whether the name is wanted.
+pub fn graphics_aside() -> Aside<(bool, bool), Chip> {
+    /// Windows can need some seconds before it has figures, above all just after sign-in, so it is looked for each second at
+    /// first and then each minute.
+    const QUICK_TRIES: u32 = 60;
+    const RETRY: u32 = 60;
+    Aside::each_second(|| {
+        let (mut gpu, mut tries, mut wait): (Option<Gpu>, u32, u32) = (None, QUICK_TRIES, 0);
+        move |(on, name): (bool, bool)| {
+            if !on {
+                (gpu, wait) = (None, 0);
+                return (None, None);
+            }
+            let read = gpu.as_ref().and_then(|g| g.read());
+            let name = gpu.as_ref().filter(|_| name && read.is_some()).map(|g| g.name());
+            if read.is_none() {
+                gpu = None;
+                // After the reading: the counters need a second between two of them.
+                if wait == 0 {
+                    gpu = Gpu::open();
+                    wait = if tries > 0 { 1 } else { RETRY };
+                    tries = tries.saturating_sub(1);
+                }
+            }
+            wait = wait.saturating_sub(1);
+            (read, name)
+        }
+    })
+}
+
 pub struct Nvidia {
     device: Device,
     utilization: UtilizationFn,
@@ -210,6 +264,8 @@ pub struct Nvidia {
     temperature: Option<TemperatureFn>,
     limit: Option<f64>,
     name: Option<String>,
+    /// How to ask what a chip draws, and all the chips to ask.
+    power: Option<(PowerFn, Vec<Device>)>,
 }
 
 impl Nvidia {
@@ -250,7 +306,17 @@ impl Nvidia {
                 let read = read(device, text.as_mut_ptr(), text.len() as u32) == 0;
                 read.then(|| String::from_utf8_lossy(&text).trim_end_matches('\0').to_string())
             });
-            Some(Nvidia { device, utilization, memory, temperature, limit, name })
+            let power = GetProcAddress(lib, s!("nvmlDeviceGetPowerUsage")).zip(GetProcAddress(lib, s!("nvmlDeviceGetCount_v2"))).and_then(|(power, count)| {
+                let count = std::mem::transmute::<RawFn, CountFn>(count);
+                let mut there = 0u32;
+                let handle = |i| {
+                    let mut device: Device = std::ptr::null_mut();
+                    (by_index(i, &mut device) == 0).then_some(device)
+                };
+                (count(&mut there) == 0).then_some(())?;
+                Some((std::mem::transmute::<RawFn, PowerFn>(power), (0..there).map(handle).collect::<Option<Vec<_>>>()?))
+            });
+            Some(Nvidia { device, utilization, memory, temperature, limit, name, power })
         }
     }
 
@@ -266,7 +332,17 @@ impl Nvidia {
             let mut t = 0u32;
             (unsafe { read(self.device, 0, &mut t) } == 0).then_some(t as f64)
         });
-        Some(Graphics { load: u.gpu as f64, memory: Memory { used: m.used, total: m.total }, celsius, limit: self.limit, built_in: false })
+        Some(Graphics { load: u.gpu as f64, memory: Memory { used: m.used, total: m.total }, celsius, limit: self.limit, built_in: false, watts: self.watts() })
+    }
+
+    /// The driver answers in milliwatts.
+    fn watts(&self) -> Option<f64> {
+        let (ask, chips) = self.power.as_ref()?;
+        let each = chips.iter().map(|chip| {
+            let mut mw = 0u32;
+            (unsafe { ask(*chip, &mut mw) } == 0).then_some(mw as f64 / 1000.0)
+        });
+        each.sum()
     }
 }
 
@@ -301,6 +377,7 @@ pub fn fmt_gb(m: Memory) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn cpu_is_busy_share_of_the_interval() {
@@ -339,6 +416,46 @@ mod tests {
             Some(g) => println!("gpu {}% {} MiB used {:?} C limit {:?}", g.load, g.memory.used >> 20, g.celsius, g.limit),
             None => println!("gpu: no reading"),
         }
+    }
+
+    /// The readings that go through a thread of their own beside the same ones asked straight: each second for a minute, both
+    /// are there, they agree, and no question takes longer than its time.
+    #[test]
+    #[ignore = "reads this machine for a minute; run with --ignored --nocapture"]
+    fn live_readings_aside_agree_with_straight_ones() {
+        let (mut chip, mut nets, mut zones, mut rooms) = (graphics_aside(), net_aside(), crate::heat::zones_aside(60), crate::drives::rooms());
+        let (own_chip, mut own_zones) = (Gpu::open(), crate::heat::Zones::open());
+        // Asked for, by this thread and by theirs; and the farthest that two answers lay apart.
+        let mut there = [[0u32; 2]; 4];
+        let mut apart = [0f64; 4];
+        let mut longest = Duration::ZERO;
+        let mut count = |k: usize, aside: Option<f64>, own: Option<f64>| {
+            there[k][0] += aside.is_some() as u32;
+            there[k][1] += own.is_some() as u32;
+            if let Some((a, b)) = aside.zip(own) {
+                apart[k] = f64::max(apart[k], (a - b).abs());
+            }
+        };
+        for _ in 0..60 {
+            let began = Instant::now();
+            let graphics = chip.ask((true, false)).and_then(|c| c.0);
+            let net = nets.ask(()).flatten();
+            let heat = zones.ask(()).flatten();
+            let room = rooms.ask("C:\\").flatten();
+            longest = longest.max(began.elapsed());
+            count(0, graphics.map(|g| g.memory.total as f64), own_chip.as_ref().and_then(|g| g.read()).map(|g| g.memory.total as f64));
+            let sum = |n: &NetBytes| n.0.iter().map(|e| (e.1 + e.2) as f64).sum::<f64>();
+            count(1, net.map(|n| sum(&n.0)), read_net().as_ref().map(sum));
+            count(2, heat, own_zones.as_mut().and_then(|z| z.read()));
+            count(3, room.map(|r| r.0 as f64), crate::drives::room_now("C:\\").map(|r| r.0 as f64));
+            std::thread::sleep(Duration::from_secs(1).saturating_sub(began.elapsed()));
+        }
+        for (k, name) in ["GPU memory", "Net bytes", "zone heat", "drive C:"].iter().enumerate() {
+            println!("{name}: aside {} of 60, straight {} of 60, at most {} apart", there[k][0], there[k][1], apart[k]);
+            assert!(there[k][0] + 3 >= there[k][1], "{name}");
+        }
+        println!("the longest second of questions took {longest:?}; stuck: {}", crate::aside::stuck());
+        assert!(apart[0] == 0.0 && apart[3] == 0.0 && !crate::aside::stuck());
     }
 
     #[test]

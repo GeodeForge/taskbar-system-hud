@@ -1,12 +1,15 @@
 //! Reads the log for the graphs, on a thread of its own, and keeps what is needed in memory.
 //!
 //! Far out, a year is shown from averages over five minutes. Close in, the days in view are kept row by row.
+//!
+//! What is kept of a day comes from one reading of it, the averages and the rows alike, with a mark of what the disk held
+//! then (log.rs, `Mark`). A day whose mark is another one now is read again, and one that is gone from the disk goes. So the
+//! window shows what the log holds, however long it is open.
 
-use crate::dates::{day_of, now, DAY_SECONDS};
+use crate::dates::{day_of, DAY_SECONDS};
 use crate::log;
 use crate::pack::*;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -15,6 +18,7 @@ pub const WIDE_STEP: i64 = 300;
 const ROWS_IN_WIDE: usize = (WIDE_STEP / STEP) as usize;
 const MOST_CLOSE: usize = 70;
 const TELL_EVERY: Duration = Duration::from_millis(120);
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
 /// One day at one of the two steps, for one computer.
 pub struct Sheet {
@@ -25,13 +29,15 @@ pub struct Sheet {
     /// Far out, how many of those rows had each column, since one can be missing from part of a row (the network
     /// during a speed check, or a meter turned off). Empty close in, where each row stands for itself.
     pub filled: Vec<[u8; OWN_COLUMNS]>,
+    /// Far out, the highest value of each column in those rows, for the columns that have none of their own for it.
+    pub highs: Vec<[u8; OWN_COLUMNS]>,
 }
 
 impl Sheet {
     /// A day row by row, as the log keeps it.
     pub fn close(rows: Vec<Option<Own>>) -> Sheet {
         let counts = rows.iter().map(|r| r.is_some() as u8).collect();
-        Sheet { step: STEP, rows, counts, filled: Vec::new() }
+        Sheet { step: STEP, rows, counts, filled: Vec::new(), highs: Vec::new() }
     }
 }
 
@@ -77,11 +83,18 @@ pub struct Shelf {
     /// The names of the other computers found in the days read so far, newest first, for the log window's choice of
     /// computer. They stay when the choice changes.
     pub names: Vec<String>,
+    /// What the disk held of each day on the shelf when it was read.
+    pub marks: HashMap<i64, log::Mark>,
+    /// Days on the shelf that the last look did not find.
+    pub missed: Vec<i64>,
+    /// Days that are there and could not be read at the last try, so that the window says so.
+    pub unread: Vec<i64>,
+    /// A folder that holds days is out of reach, and nothing says which days those are.
+    pub away: bool,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Wish {
-    pub archive: bool,
     pub from: i64,
     pub to: i64,
     /// The view is so near that single rows can be told apart.
@@ -109,6 +122,28 @@ impl Shelf {
         self.views.iter().all(|v| v.wide.contains_key(&day) && (!close || v.close.contains_key(&day)))
     }
 
+    /// Whether a day on the shelf was read from what the disk holds now.
+    fn is_as(&self, day: i64, mark: &log::Mark) -> bool {
+        self.marks.get(&day) == Some(mark)
+    }
+
+    /// Takes away the days that are not among those `there`, and that the look before did not find either, so that a drive that
+    /// was slow to answer once takes none away. Says whether there were any.
+    fn let_go(&mut self, there: &[i64]) -> bool {
+        let missing: Vec<i64> = self.marks.keys().copied().filter(|d| there.binary_search(d).is_err()).collect();
+        let gone: Vec<i64> = missing.iter().copied().filter(|d| self.missed.contains(d)).collect();
+        for day in &gone {
+            self.marks.remove(day);
+            for view in &mut self.views {
+                view.wide.remove(day);
+                view.close.remove(day);
+                view.notes.remove(day);
+            }
+        }
+        self.missed = missing;
+        !gone.is_empty()
+    }
+
     /// The first moment any of the computers has a reading for, from the first day.
     pub fn first_reading(&self) -> Option<i64> {
         let day = *self.days.first()?;
@@ -123,6 +158,11 @@ impl Shelf {
     pub fn first_read(&self) -> bool {
         self.days.first().is_some_and(|d| self.views.iter().any(|v| v.wide.contains_key(d)))
     }
+
+    /// Whether days from one to another may be left out, because they could not be read.
+    pub fn left_out(&self, from: i64, to: i64) -> bool {
+        self.away || self.unread.iter().any(|d| (from..=to).contains(d))
+    }
 }
 
 pub struct Loader {
@@ -131,12 +171,12 @@ pub struct Loader {
 }
 
 impl Loader {
-    /// `tell` is called from the loading thread when there is something new to show.
-    pub fn start(folder: PathBuf, tell: impl Fn() + Send + 'static) -> Loader {
+    /// `places` says where the log is, each time it is looked up, since the archive's place can change meanwhile. `tell` is called from the loading thread when there is something new to show.
+    pub fn start(places: impl Fn() -> log::Places + Send + 'static, tell: impl Fn() + Send + 'static) -> Loader {
         let shelf = Arc::new(Mutex::new(Shelf::default()));
         let (ask, asked) = channel();
         let on = shelf.clone();
-        std::thread::spawn(move || load(&folder, &on, &asked, &tell));
+        std::thread::spawn(move || load(&places, &on, &asked, &tell));
         Loader { shelf, ask }
     }
 
@@ -149,59 +189,76 @@ impl Loader {
     }
 }
 
-fn load(folder: &std::path::Path, shelf: &Mutex<Shelf>, asked: &Receiver<Wish>, tell: &dyn Fn()) {
+fn load(look: &dyn Fn() -> log::Places, shelf: &Mutex<Shelf>, asked: &Receiver<Wish>, tell: &dyn Fn()) {
     let Ok(mut wish) = asked.recv() else { return };
-    let mut archive = (wish.archive, wish.who.clone());
+    let mut shown = wish.who.clone();
     shelf.lock().unwrap().regroup(&wish.who);
-    let mut written = (0, 0);
     let mut told = Instant::now();
+    // Days that are there and cannot be read now. They stay off the shelf, and each new wish tries them again.
+    let mut unread: Vec<i64> = Vec::new();
     loop {
         // Only the last wish counts.
         while let Ok(newer) = asked.try_recv() {
             wish = newer;
         }
-        let days = log::days(folder, wish.archive);
-        let today = day_of(now());
-        let seen = std::mem::replace(&mut written, (today, log::written(folder, today)));
-        // The sheets of a day that has grown stay on the shelf until the new ones are there, so nothing blinks.
-        let mut grown: Vec<i64> = if seen == written { Vec::new() } else { vec![today] };
-        if seen.0 != today {
-            grown.push(seen.0);
-        }
-        grown.retain(|d| days.contains(d));
+        let mut places = look();
+        let (days, whole) = log::marked_days(&places);
+        let away = log::some_away(&places) || !whole;
+        let looked = Instant::now();
         let mut untold = {
             let mut s = shelf.lock().unwrap();
-            if (wish.archive, wish.who.clone()) != archive {
-                if wish.archive != archive.0 {
-                    let names = std::mem::take(&mut s.names);
-                    *s = Shelf { names, ..Shelf::default() };
-                }
+            let other = wish.who != shown;
+            if other {
                 // Computers still ticked keep what is loaded for them; those newly ticked begin empty.
                 s.regroup(&wish.who);
-                archive = (wish.archive, wish.who.clone());
+                shown = wish.who.clone();
             }
-            let news = s.days != days || !s.known;
-            s.days = days.clone();
-            s.known = true;
-            news
+            let now: Vec<i64> = days.iter().map(|d| d.0).collect();
+            let news = other || s.days != now || !s.known || s.away != away;
+            // With a folder out of reach, a day that is not found is not gone.
+            let gone = !away && s.let_go(&now);
+            s.days = now;
+            (s.known, s.away) = (true, away);
+            news || gone
         };
-        while (wish.archive, wish.who.clone()) == archive {
-            let missing = next_day(&shelf.lock().unwrap(), &days, &wish);
-            let Some(day) = missing.or(grown.last().copied()) else { break };
-            grown.retain(|d| *d != day);
-            let read = log::read_day(folder, day, wish.archive).unwrap_or_else(|| Day::new(day));
-            let names = shown_names(&read);
-            let views = views_of(&read, &wish.who);
-            drop(read);
-            let mut s = shelf.lock().unwrap();
-            for name in names.into_iter().filter(|n| !n.is_empty()) {
-                if !s.names.contains(&name) {
-                    s.names.push(name);
-                }
+        // The days are looked up again now and then while many are read, so that today does not wait for a whole year.
+        let mut all = false;
+        while wish.who == shown {
+            let next = next_days(&shelf.lock().unwrap(), &days, &unread, &wish, log::at_once());
+            if next.is_empty() {
+                all = true;
+                break;
             }
-            put(&mut s, day, views, &wish);
-            drop(s);
-            untold = true;
+            let read = |places: &log::Places, day: i64| {
+                let (read, whole) = log::read_whole(places, day);
+                (read.is_some(), whole.then(|| Loaded::of(read.unwrap_or_else(|| Day::new(day)), &wish)))
+            };
+            let found: Vec<(bool, Option<Loaded>)> = std::thread::scope(|threads| {
+                let (first, rest) = next.split_first().unwrap();
+                let rest: Vec<_> = rest.iter().map(|(day, _)| threads.spawn(|| read(&places, *day))).collect();
+                let first = read(&places, first.0);
+                // One that broke off counts as a day that could not be read.
+                std::iter::once(first).chain(rest.into_iter().map(|t| t.join().unwrap_or((true, None)))).collect()
+            });
+            for ((day, mark), (mut there, mut loaded)) in next.into_iter().zip(found) {
+                if !there {
+                    // It may have moved to the archive, or the archive to another folder, since the places were looked up.
+                    places = look();
+                    (there, loaded) = read(&places, day);
+                }
+                let mut s = shelf.lock().unwrap();
+                // A day that was in the list and is nowhere now is not one without readings: its folder may have gone.
+                let Some(loaded) = loaded.filter(|_| there) else {
+                    unread.push(day);
+                    if !s.unread.contains(&day) {
+                        s.unread.push(day);
+                        untold = true;
+                    }
+                    continue;
+                };
+                loaded.put(&mut s, day, mark, &wish);
+                untold = true;
+            }
             if told.elapsed() >= TELL_EVERY {
                 tell();
                 told = Instant::now();
@@ -210,12 +267,23 @@ fn load(folder: &std::path::Path, shelf: &Mutex<Shelf>, asked: &Receiver<Wish>, 
             while let Ok(newer) = asked.try_recv() {
                 wish = newer;
             }
+            if looked.elapsed() >= LOOK_AGAIN {
+                break;
+            }
+        }
+        if all {
+            let mut s = shelf.lock().unwrap();
+            if s.unread.len() != unread.len() || s.unread.iter().any(|d| !unread.contains(d)) {
+                s.unread = unread.clone();
+                untold = true;
+            }
+            unread.clear();
         }
         if untold {
             tell();
             told = Instant::now();
         }
-        if (wish.archive, wish.who.clone()) == archive {
+        if all {
             match asked.recv() {
                 Ok(newer) => wish = newer,
                 Err(_) => return,
@@ -224,26 +292,54 @@ fn load(folder: &std::path::Path, shelf: &Mutex<Shelf>, asked: &Receiver<Wish>, 
     }
 }
 
-/// The day to read next: first those in view, near the middle of it, then the rest from new to old.
-fn next_day(shelf: &Shelf, days: &[i64], wish: &Wish) -> Option<i64> {
-    let in_view = |d: &&i64| (wish.from..=wish.to).contains(*d);
+/// The days to read next, `most` at once, with their marks: first those in view, near the middle of it, then the rest from new
+/// to old. In each part, those that are not there at all come before those that are not on the shelf as they are now.
+fn next_days(shelf: &Shelf, days: &[(i64, log::Mark)], unread: &[i64], wish: &Wish, most: usize) -> Vec<(i64, log::Mark)> {
+    let in_view = |d: i64| (wish.from..=wish.to).contains(&d);
     let middle = (wish.from + wish.to) / 2;
-    let missing = |d: &&i64| !shelf.has(**d, wish.close);
-    let near = days.iter().filter(in_view).filter(missing).min_by_key(|d| (**d - middle).abs());
-    near.or_else(|| days.iter().rev().find(|d| !shelf.has(**d, false))).copied()
+    let wanted = |(d, mark): &&(i64, log::Mark)| !unread.contains(d) && !(shelf.has(*d, in_view(*d) && wish.close) && shelf.is_as(*d, mark));
+    let mut next: Vec<&(i64, log::Mark)> = days.iter().filter(wanted).collect();
+    next.sort_by_key(|(d, _)| match in_view(*d) {
+        true => (0, shelf.has(*d, wish.close), (d - middle).abs(), *d),
+        false => (1, shelf.has(*d, false), 0, -d),
+    });
+    next.into_iter().take(most).cloned().collect()
 }
 
-/// Puts a day on the shelf, one view for each computer, in the order of `wish.who`.
-fn put(shelf: &mut Shelf, day: i64, views: Vec<(Vec<Option<Own>>, Vec<Note>)>, wish: &Wish) {
-    let close = wish.close && (wish.from..=wish.to).contains(&day);
-    for (view, (rows, notes)) in shelf.views.iter_mut().zip(views) {
-        view.wide.insert(day, Arc::new(widen(&rows)));
-        view.notes.insert(day, notes);
-        if close {
-            view.close.insert(day, Arc::new(Sheet::close(rows)));
+/// A day as the shelf keeps it, made by the thread that read it.
+struct Loaded {
+    names: Vec<String>,
+    /// One for each computer, in the order of `wish.who`.
+    views: Vec<(Sheet, Option<Sheet>, Vec<Note>)>,
+}
+
+impl Loaded {
+    fn of(day: Day, wish: &Wish) -> Loaded {
+        let close = wish.close && (wish.from..=wish.to).contains(&day.day);
+        let names = shown_names(&day);
+        let views = views_of(&day, &wish.who);
+        drop(day);
+        Loaded { names, views: views.into_iter().map(|(rows, notes)| (widen(&rows), close.then(|| Sheet::close(rows)), notes)).collect() }
+    }
+
+    fn put(self, shelf: &mut Shelf, day: i64, mark: log::Mark, wish: &Wish) {
+        shelf.marks.insert(day, mark);
+        for name in self.names.into_iter().filter(|n| !n.is_empty()) {
+            if !shelf.names.contains(&name) {
+                shelf.names.push(name);
+            }
         }
-        if view.close.len() > MOST_CLOSE {
-            view.close.retain(|d, _| (wish.from - 1..=wish.to + 1).contains(d));
+        for (view, (wide, close, notes)) in shelf.views.iter_mut().zip(self.views) {
+            view.wide.insert(day, Arc::new(wide));
+            view.notes.insert(day, notes);
+            // Rows of an earlier reading would hide what this one has.
+            match close {
+                Some(close) => view.close.insert(day, Arc::new(close)),
+                None => view.close.remove(&day),
+            };
+            if view.close.len() > MOST_CLOSE {
+                view.close.retain(|d, _| (wish.from - 1..=wish.to + 1).contains(d));
+            }
         }
     }
 }
@@ -261,6 +357,10 @@ fn widen(rows: &[Option<Own>]) -> Sheet {
         .chunks(ROWS_IN_WIDE)
         .map(|part| std::array::from_fn(|c| part.iter().flatten().filter(|r| r[c] != NONE).count() as u8))
         .collect();
+    let highs = rows
+        .chunks(ROWS_IN_WIDE)
+        .map(|part| std::array::from_fn(|c| part.iter().flatten().map(|r| r[c]).filter(|v| *v != NONE).max().unwrap_or(NONE)))
+        .collect();
     let rows = rows
         .chunks(ROWS_IN_WIDE)
         .map(|part| {
@@ -268,7 +368,7 @@ fn widen(rows: &[Option<Own>]) -> Sheet {
             (!there.is_empty()).then(|| std::array::from_fn(|c| join(c, there.iter().map(|r| r[c]))))
         })
         .collect();
-    Sheet { step: WIDE_STEP, rows, counts, filled }
+    Sheet { step: WIDE_STEP, rows, counts, filled, highs }
 }
 
 fn join(column: usize, values: impl Iterator<Item = u8>) -> u8 {
@@ -276,24 +376,72 @@ fn join(column: usize, values: impl Iterator<Item = u8>) -> u8 {
     if matches!(column, CPU_MOST | GPU_MOST | DOWN_MOST | UP_MOST | TOP) {
         return values.max().unwrap_or(NONE);
     }
-    // Rates and counts are kept on scales that double; their averages are taken as plain figures.
-    let (rate, count_of) = (matches!(column, DOWN | UP), column == PROCESSES);
+    // Rates, counts and watts are kept on scales that double; their averages are taken as plain figures.
+    let (read, write): (fn(u8) -> f64, fn(f64) -> u8) = match column {
+        DOWN | UP => (to_rate, from_rate),
+        PROCESSES => (to_count, from_count),
+        WATTS => (to_watts, from_watts),
+        _ => (f64::from, |mean| mean.round() as u8),
+    };
     let (mut sum, mut count) = (0.0, 0);
     for v in values {
-        sum += if rate { to_rate(v) } else if count_of { to_count(v) } else { v as f64 };
+        sum += read(v);
         count += 1;
     }
-    match (count, sum / count as f64) {
-        (0, _) => NONE,
-        (_, mean) if rate => from_rate(mean),
-        (_, mean) if count_of => from_count(mean),
-        (_, mean) => mean.round() as u8,
-    }
+    if count == 0 { NONE } else { write(sum / count as f64) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long the first opening of a year takes in the log window: a made-up, restless year of this computer and LISTED
+    /// others (none unless given), or the finished days in LOGS. LOAD says how many threads to keep busy meanwhile.
+    #[test]
+    #[ignore = "makes up a year of log in a folder of its own; run with --release --ignored --nocapture"]
+    fn live_year() {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let listed = number("LISTED");
+        let today = day_of(crate::dates::now());
+        let made = std::env::temp_dir().join(format!("hud-window-year-{listed}"));
+        let folder = std::env::var("LOGS").map_or(made.clone(), std::path::PathBuf::from);
+        if folder == made {
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut day = busy_day(listed);
+            for d in today - 365..today {
+                day.day = d;
+                std::fs::write(folder.join(format!("{}.hudlog", crate::dates::write(d))), day.pack()).unwrap();
+            }
+        }
+        for _ in 0..number("LOAD") {
+            std::thread::spawn(|| loop {
+                std::hint::spin_loop();
+            });
+        }
+        let place = folder.clone();
+        let who = if listed > 0 { vec![None, Some("pc0".to_string())] } else { vec![None] };
+        let started = Instant::now();
+        let loader = Loader::start(move || log::Places::only(place.clone()), || {});
+        loader.wish(Wish { from: today - 365, to: today, close: false, who });
+        let mut first = None;
+        loop {
+            {
+                let shelf = loader.shelf();
+                let read = shelf.views.first().map_or(0, |v| v.wide.len());
+                if read > 0 && first.is_none() {
+                    first = Some(started.elapsed());
+                }
+                if shelf.known && read == shelf.days.len() {
+                    println!("{listed} others, {read} days, {} at once: the first after {:?}, all after {:?}", log::at_once(), first.unwrap_or_default(), started.elapsed());
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if folder == made {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
 
     #[test]
     fn five_minutes_keep_their_average_and_their_highest() {
@@ -303,6 +451,7 @@ mod tests {
             r[CPU] = if i < 15 { 20 } else { 40 };
             r[CPU_MOST] = i as u8;
             r[DOWN] = if i == 0 { from_rate(3e7) } else { from_rate(0.0) };
+            r[WATTS] = from_watts(if i < 15 { 10.0 } else { 100.0 });
             *row = Some(r);
         }
         let wide = widen(&rows);
@@ -310,18 +459,21 @@ mod tests {
         let r = wide.rows[0].unwrap();
         assert_eq!((r[CPU], r[CPU_MOST], r[GPU]), (30, 29, NONE));
         assert!((to_rate(r[DOWN]) / 1e6 - 1.0).abs() < 0.1);
+        assert!((to_watts(r[WATTS]) / 55.0 - 1.0).abs() < 0.03, "the average of the watts and not of their bytes");
         assert!(wide.rows[1].is_none());
     }
 
     #[test]
     fn days_in_view_are_read_first() {
-        let days: Vec<i64> = (1..=100).collect();
+        let days: Vec<(i64, log::Mark)> = (1..=100).map(|d| (d, log::Mark::default())).collect();
+        let next_days = |shelf: &Shelf, wish: &Wish, most| next_days(shelf, &days, &[], wish, most).into_iter().map(|d| d.0).collect::<Vec<_>>();
         let mut shelf = Shelf::default();
-        let wish = Wish { from: 10, to: 14, close: true, archive: false, who: vec![None, Some("nas".into())] };
+        let wish = Wish { from: 10, to: 14, close: true, who: vec![None, Some("nas".into())] };
         shelf.regroup(&wish.who);
         let mut order = Vec::new();
-        while let Some(day) = next_day(&shelf, &days, &wish) {
-            put(&mut shelf, day, views_of(&Day::new(day), &wish.who), &wish);
+        assert_eq!(next_days(&shelf, &wish, 7), [12, 11, 13, 10, 14, 100, 99]);
+        while let [day] = next_days(&shelf, &wish, 1)[..] {
+            Loaded::of(Day::new(day), &wish).put(&mut shelf, day, log::Mark::default(), &wish);
             order.push(day);
         }
         assert_eq!(&order[..1], [12]);
@@ -331,7 +483,164 @@ mod tests {
         // A computer ticked later begins empty, so its days are read again; one still ticked keeps its own.
         shelf.regroup(&[Some("nas".into()), Some("pi".into())]);
         assert_eq!((shelf.views[0].wide.len(), shelf.views[1].wide.len()), (100, 0));
-        assert_eq!(next_day(&shelf, &days, &wish), Some(12));
+        assert_eq!(next_days(&shelf, &wish, 1), [12]);
+    }
+
+    /// A folder with days of its own for a test, each with readings in its first `rows` rows.
+    struct Kept(std::path::PathBuf);
+
+    impl Kept {
+        fn new(name: &str) -> Kept {
+            let folder = std::env::temp_dir().join(format!("hud-shelf-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            Kept(folder)
+        }
+
+        fn file(&self, day: i64) -> std::path::PathBuf {
+            self.0.join(crate::dates::write(day) + ".hudlog")
+        }
+
+        fn write(&self, day: i64, rows: usize) {
+            let mut whole = Day::new(day);
+            whole.rows[..rows].fill(Some([40; COLUMNS]));
+            std::fs::write(self.file(day), whole.pack()).unwrap();
+        }
+
+        fn loader(&self) -> Loader {
+            let places = log::Places::only(self.0.clone());
+            Loader::start(move || places.clone(), || {})
+        }
+    }
+
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Asks for the wish as the window's timer does, until the shelf is as wanted.
+    fn until(loader: &Loader, wish: &Wish, what: &str, wanted: impl Fn(&Shelf) -> bool) {
+        for _ in 0..200 {
+            loader.wish(wish.clone());
+            std::thread::sleep(Duration::from_millis(25));
+            if wanted(&loader.shelf()) {
+                return;
+            }
+        }
+        panic!("{what}");
+    }
+
+    /// How many seconds a day has readings for, as the graphs and the totals take them.
+    fn covered(shelf: &Shelf, day: i64, close: bool) -> i64 {
+        let span = crate::span::Span { from: (day * DAY_SECONDS) as f64, to: ((day + 1) * DAY_SECONDS) as f64 };
+        shelf.views.first().map_or(0, |v| crate::summary::totals(v, &[span], close).covered)
+    }
+
+    /// The window is open close in, then far out or at another day, and the day goes on and ends meanwhile. Close in again, it
+    /// has every reading, and the totals too.
+    #[test]
+    fn a_day_seen_close_in_earlier_has_its_later_readings() {
+        let kept = Kept::new("later");
+        kept.write(4, 10);
+        kept.write(5, 1000);
+        let loader = kept.loader();
+        let wish = |from, to, close| Wish { from, to, close, who: vec![None] };
+        until(&loader, &wish(5, 5, true), "close in", |s| covered(s, 5, true) == 10_000);
+        for (away, rows) in [(wish(1, 7, false), 4000), (wish(4, 4, true), 8640)] {
+            kept.write(5, rows);
+            let all = rows as i64 * STEP;
+            until(&loader, &away, "far out", |s| covered(s, 5, false) == all);
+            // Never the older rows, also not until the day is read again.
+            assert_eq!(covered(&loader.shelf(), 5, true), all);
+            until(&loader, &wish(5, 5, true), "close in again", |s| covered(s, 5, true) == all && s.views[0].close.contains_key(&5));
+        }
+    }
+
+    /// Whatever day changes on the disk, today's or an older one, the shelf has it as it is there; one that is deleted goes.
+    #[test]
+    fn the_shelf_follows_the_disk_for_every_day() {
+        let kept = Kept::new("follows");
+        (1..=4).for_each(|day| kept.write(day, 100));
+        let loader = kept.loader();
+        let wish = Wish { from: 3, to: 4, close: true, who: vec![None] };
+        until(&loader, &wish, "all four", |s| (1..=4).all(|d| covered(s, d, true) == 1000));
+        kept.write(1, 300);
+        kept.write(3, 200);
+        until(&loader, &wish, "two that changed", |s| [1, 2, 3, 4].map(|d| covered(s, d, true)) == [3000, 1000, 2000, 1000]);
+        std::fs::remove_file(kept.file(2)).unwrap();
+        std::fs::remove_file(kept.file(4)).unwrap();
+        until(&loader, &wish, "two that are gone", |s| s.days == [1, 3] && [1, 2, 3, 4].map(|d| covered(s, d, true)) == [3000, 0, 2000, 0]);
+        assert!(loader.shelf().unread.is_empty() && !loader.shelf().away);
+    }
+
+    /// Days whose folder goes while they are read are said to be left out. They are not days without readings.
+    #[test]
+    fn a_day_that_goes_while_it_is_read_is_not_an_empty_one() {
+        let kept = Kept::new("goes");
+        let days = 1..=12;
+        days.clone().for_each(|day| kept.write(day, 100));
+        let (folder, places) = (kept.0.clone(), log::Places::only(kept.0.clone()));
+        // The look takes so long that the first news comes after the first few days. The folder goes with it.
+        let look = move || {
+            std::thread::sleep(TELL_EVERY + Duration::from_millis(30));
+            places.clone()
+        };
+        let loader = Loader::start(look, move || {
+            let _ = std::fs::remove_dir_all(&folder);
+        });
+        loader.wish(Wish { from: 1, to: 12, close: true, who: vec![None] });
+        for _ in 0..600 {
+            std::thread::sleep(Duration::from_millis(10));
+            let s = loader.shelf();
+            if s.views.first().is_some_and(|v| v.wide.len() + s.unread.len() == 12) {
+                break;
+            }
+        }
+        let s = loader.shelf();
+        assert!((1..=4).contains(&s.views[0].wide.len()), "{} days read", s.views[0].wide.len());
+        for day in days {
+            assert_eq!((covered(&s, day, true) == 1000, s.left_out(day, day)), (s.views[0].wide.contains_key(&day), !s.views[0].wide.contains_key(&day)), "day {day}");
+        }
+    }
+
+    /// A day that is there and cannot be read is known as such, so that the window says so, until it can be
+    /// read again.
+    #[test]
+    fn a_day_that_cannot_be_read_is_said_to_be_left_out() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let own = std::env::temp_dir().join(format!("hud-shelf-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&own);
+        std::fs::create_dir_all(&own).unwrap();
+        let file = |day| own.join(crate::dates::write(day) + ".hudlog");
+        for number in 1..=5 {
+            let mut day = Day::new(number);
+            day.rows[7] = Some([40; COLUMNS]);
+            std::fs::write(file(number), day.pack()).unwrap();
+        }
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(file(3)).unwrap();
+        let places = log::Places::only(own.clone());
+        let loader = Loader::start(move || places.clone(), || {});
+        let wish = Wish { from: 1, to: 5, close: false, who: vec![None] };
+        let wait_for = |days: usize, unread: &[i64]| {
+            for _ in 0..400 {
+                let s = loader.shelf();
+                if s.views.first().is_some_and(|v| v.wide.len() == days) && s.unread == unread {
+                    return;
+                }
+                drop(s);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("not {days} days with {unread:?} unread");
+        };
+        loader.wish(wish.clone());
+        wait_for(4, &[3]);
+        assert!([(1, 5), (3, 3), (1, 2), (4, 5)].map(|(a, b)| loader.shelf().left_out(a, b)) == [true, true, false, false]);
+        drop(held);
+        loader.wish(wish);
+        wait_for(5, &[]);
+        assert!(!loader.shelf().left_out(1, 5));
+        std::fs::remove_dir_all(&own).unwrap();
     }
 
     #[test]

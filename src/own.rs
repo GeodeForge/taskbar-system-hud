@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::{
@@ -11,11 +11,14 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Shell::CommandLineToArgvW;
 
 const LONGEST_PATH: usize = 32_768;
 /// ProcessImageFileMapping: Windows answers whether an open file is the one that a process runs from.
 const IS_IMAGE_OF: PROCESSINFOCLASS = PROCESSINFOCLASS(44);
+/// ProcessCommandLineInformation: the words that a process was started with.
+const WORDS_OF: PROCESSINFOCLASS = PROCESSINFOCLASS(60);
 const ANYTHING: u32 = GENERIC_ALL.0 | GENERIC_WRITE.0;
 const TAKE_OVER: u32 = DELETE.0 | WRITE_DAC.0 | WRITE_OWNER.0 | ANYTHING;
 const CHANGE_FILE: u32 = TAKE_OVER | FILE_WRITE_DATA.0 | FILE_APPEND_DATA.0;
@@ -85,14 +88,39 @@ fn rights_above(folder: &Path) -> u32 {
     }
 }
 
-fn plain(path: &str) -> PathBuf {
+pub fn plain(path: &str) -> PathBuf {
     match (path.strip_prefix("\\\\?\\UNC\\"), path.strip_prefix("\\\\?\\")) {
         (Some(share), _) => format!("\\\\{share}").into(),
         (None, rest) => rest.unwrap_or(path).into(),
     }
 }
 
-unsafe fn written(sid: PSID) -> Option<String> {
+/// The words that a program was started with, its own name first. None if this program may not know them, or if it is gone.
+pub fn words_of(id: u32) -> Option<Vec<String>> {
+    // Windows writes where the text is and how long, and then the text. The longest command line has 32,767 characters.
+    let mut answer = vec![0u64; 8200];
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
+        let size = size_of_val(&answer[..]) as u32;
+        let status = NtQueryInformationProcess(process, WORDS_OF, answer.as_mut_ptr() as *mut _, size, std::ptr::null_mut());
+        let _ = CloseHandle(process);
+        let line = &*(answer.as_ptr() as *const UNICODE_STRING);
+        if status != STATUS_SUCCESS || line.Length == 0 || line.Buffer.is_null() {
+            return None;
+        }
+        let line = HSTRING::from_wide(std::slice::from_raw_parts(line.Buffer.0, line.Length as usize / 2));
+        let mut count = 0;
+        let words = CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut count);
+        if words.is_null() {
+            return None;
+        }
+        let found = std::slice::from_raw_parts(words, count as usize).iter().map(|w| String::from_utf16_lossy(w.as_wide())).collect();
+        let _ = LocalFree(Some(HLOCAL(words as *mut _)));
+        Some(found)
+    }
+}
+
+pub unsafe fn written(sid: PSID) -> Option<String> {
     let mut text = PWSTR::null();
     ConvertSidToStringSidW(sid, &mut text).ok()?;
     let copy = text.to_string().ok();
@@ -100,7 +128,8 @@ unsafe fn written(sid: PSID) -> Option<String> {
     copy
 }
 
-fn me() -> Option<String> {
+/// The account number of the person who runs this program.
+pub fn me() -> Option<String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
@@ -356,7 +385,7 @@ mod tests {
     fn allow(path: &Path, who: &str, rights: &str) {
         let grant = format!("*{who}:{rights}");
         let how = ["/inheritance:r", "/grant", &grant];
-        let done = std::process::Command::new("icacls").arg(path).args(how).output().unwrap();
+        let done = crate::trial::hidden("icacls").arg(path).args(how).output().unwrap();
         assert!(done.status.success());
     }
 

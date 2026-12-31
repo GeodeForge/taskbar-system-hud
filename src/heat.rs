@@ -120,6 +120,24 @@ impl Zones {
     }
 }
 
+/// The zones, read aside, because it is the computer's firmware that answers. They are looked for again while there are none:
+/// each second for the first `quick` times, since the counter may not be ready soon after a start, then each minute.
+pub fn zones_aside(quick: u32) -> crate::aside::Aside<(), Option<f64>> {
+    crate::aside::Aside::each_second(move || {
+        let (mut zones, mut missed) = (Zones::open(), 0u32);
+        move |()| {
+            if zones.is_none() {
+                missed = missed.wrapping_add(1);
+                if missed <= quick || missed % 60 == 0 {
+                    zones = Zones::open();
+                }
+                return None;
+            }
+            zones.as_mut().and_then(|z| z.read())
+        }
+    })
+}
+
 impl Drop for Zones {
     fn drop(&mut self) {
         unsafe {
@@ -185,6 +203,17 @@ pub struct Capacity {
     /// Windows says the chip is built into the processor. Its own memory says nothing about that: some processors set
     /// aside tens of gigabytes for their graphics.
     pub built_in: bool,
+    /// It is a chip, and no screen that a program makes.
+    pub chip: bool,
+}
+
+/// Whether an adapter is a chip, by what Windows says of its kind (D3DKMT_ADAPTERTYPE, whose bits stand in this order). The
+/// screen of a remote desktop, a shared one and one on a USB cable have an "indirect display device", which draws nothing
+/// itself and gives the memory of the chip that does as its own. One that Windows does not tell the kind of is taken for a chip.
+pub fn is_chip(kind: Option<u32>) -> bool {
+    const SOFTWARE: u32 = 1 << 2;
+    const INDIRECT_DISPLAY: u32 = 1 << 6;
+    kind.is_none_or(|k| k & (SOFTWARE | INDIRECT_DISPLAY) == 0)
 }
 
 /// The adapters that Windows marks as built into the processor, by their identifier (LUID).
@@ -221,6 +250,7 @@ pub fn capacities() -> Vec<Capacity> {
                 borrowed: size.DedicatedSystemMemorySize + size.SharedSystemMemorySize,
                 name: about.map(|a| until_zero(&a.AdapterString)).filter(|n| !n.is_empty()),
                 built_in: built_in.contains(&(luid.HighPart, luid.LowPart)),
+                chip: is_chip(ask::<D3DKMT_ADAPTERTYPE>(adapter, KMTQAITYPE_ADAPTERTYPE).map(|t| unsafe { t.Anonymous.Value })),
             });
         }
     });
@@ -262,6 +292,21 @@ mod tests {
     fn live_heat() {
         println!("graphics {:?} C, zones {:?}", graphics(), Zones::open().and_then(|mut z| z.read()));
         println!("fahrenheit region {}, processes {:?}", region_uses_fahrenheit(), crate::sample::read_processes());
+    }
+
+    #[test]
+    #[ignore = "reads this machine; run with --ignored --nocapture"]
+    fn live_adapters() {
+        let built_in = built_in_adapters();
+        each_adapter(|a| {
+            let kind = |what| ask::<D3DKMT_ADAPTERTYPE>(a, what).map(|t| format!("{:#018b}", unsafe { t.Anonymous.Value }));
+            let name = ask::<D3DKMT_ADAPTERREGISTRYINFO>(a, KMTQAITYPE_ADAPTERREGISTRYINFO).map(|r| until_zero(&r.AdapterString));
+            let size = ask::<D3DKMT_SEGMENTSIZEINFO>(a, KMTQAITYPE_GETSEGMENTSIZE).map(|s| [s.DedicatedVideoMemorySize, s.DedicatedSystemMemorySize, s.SharedSystemMemorySize].map(|b| b >> 20));
+            let heat = ask::<D3DKMT_ADAPTER_PERFDATA>(a, KMTQAITYPE_ADAPTERPERFDATA).map(|d| d.Temperature);
+            let limits = ask::<D3DKMT_ADAPTER_PERFDATACAPS>(a, KMTQAITYPE_ADAPTERPERFDATA_CAPS).map(|c| (c.TemperatureWarning, c.TemperatureMax));
+            let luid = (a.AdapterLuid.HighPart, a.AdapterLuid.LowPart);
+            println!("{luid:x?} {name:?}, type {:?}, of its rendering {:?}, MiB {size:?}, built in {}, heat {heat:?} of {limits:?}", kind(KMTQAITYPE_ADAPTERTYPE), kind(KMTQAITYPE_ADAPTERTYPE_RENDER), built_in.contains(&luid));
+        });
     }
 
     #[test]

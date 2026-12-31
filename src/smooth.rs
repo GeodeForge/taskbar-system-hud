@@ -42,10 +42,11 @@ fn pixels(w: i32, h: i32, fill: Rgb, edge: Option<(Rgb, i32)>, radius: f32) -> V
 /// the radius. A corner as wide as the box makes a circle.
 ///
 /// Only the corners need to be blended. A large box is drawn from a small one, of which the four corners are placed and
-/// the straight parts between them filled, so a card costs no more than a button (review040w 12).
+/// the straight parts between them filled, so a card costs no more than a button.
 pub unsafe fn rounded(dc: HDC, r: RECT, fill: Rgb, edge: Option<(Rgb, i32)>, corner: i32) {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+    // Nothing of it is seen where only a strip of the window is drawn.
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 || !RectVisible(dc, &r).as_bool() {
         return;
     }
     let width = edge.map_or(0, |e| e.1);

@@ -26,6 +26,14 @@ h1{font-size:18px;margin:6px 0 2px}
 .about{color:var(--ink2);margin:0 0 12px}
 .about:empty, .trouble:empty { display: none; }
 .trouble { color: var(--warn); font-weight: 600; margin: 0 0 12px; }
+.all{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;margin:6px 0 14px}
+.all button{font:inherit;text-align:left;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:7px 12px;min-width:0;min-height:52px;cursor:pointer;display:flex;flex-direction:column;justify-content:flex-start}
+.all button[aria-pressed=true]{border-color:var(--s1);box-shadow:inset 0 0 0 1px var(--s1)}
+.all span{overflow:hidden;max-width:100%}
+.all .name{font-weight:600;white-space:nowrap;text-overflow:ellipsis}
+.all .few{color:var(--ink2);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;text-overflow:ellipsis}
+.all .look{color:var(--warn);font-size:12px;font-weight:600;max-height:4.2em;overflow-wrap:anywhere}
+.all .look:empty{display:none}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
 .tile{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
 .tile .label{color:var(--ink2);font-size:12px}
@@ -34,15 +42,21 @@ h1{font-size:18px;margin:6px 0 2px}
 .bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 10px}
 .bar button{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
 .bar button[aria-pressed=true]{border-color:var(--s1);color:var(--s1);font-weight:600}
+.bar button:disabled{opacity:.45;cursor:default}
 .bar .hint{color:var(--ink2);font-size:12px;margin-left:auto}
 .chart{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:8px 10px 4px;margin-bottom:10px;position:relative}
 .chart h2{font-size:13px;font-weight:600;margin:0 0 2px;display:flex;gap:14px;align-items:center}
 .chart h2 .key{font-weight:400;color:var(--ink2);font-size:12px;display:flex;align-items:center;gap:5px}
+.chart p{font-size:12px;color:var(--ink2);margin:0 0 4px}
 .chart h2 .swatch{display:inline-block;width:14px;height:3px;border-radius:2px}
 canvas{display:block;width:100%;height:150px;touch-action:pan-y;cursor:crosshair}
 .tip{position:fixed;pointer-events:none;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.15);display:none;white-space:nowrap;font-variant-numeric:tabular-nums;z-index:5}
 .none{color:var(--ink2);font-size:12px;padding:30px 0;text-align:center}
 details{margin-top:14px}
+#diary .bar{margin:8px 0}
+#diary .note{color:var(--ink2);font-size:12px;margin:0 0 8px}
+#diary input{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:3px 8px;color-scheme:light dark}
+#diary pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0;font-variant-numeric:tabular-nums}
 table{border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
 td,th{padding:2px 8px;text-align:right;border-bottom:1px solid var(--line)}
 th:first-child,td:first-child{text-align:left}
@@ -61,8 +75,9 @@ footer{color:var(--ink2);font-size:12px;text-align:center;padding:10px}
 <a class="contact" href="https://github.com/GeodeForge/geodeforge/discussions?discussions_q=HUD" target="_blank" rel="noopener noreferrer"><span data-t>Contact us</span> ↗</a>
 </header>
 <main>
+  <div class="all" id="all" role="group" aria-label="Computers" data-t-label hidden></div>
   <h1 id="host">Taskbar System HUD</h1>
-  <p class="about" id="about" data-t>Reading…</p>
+  <p class="about" id="about" data-t>Loading…</p>
   <p class="about" id="more"></p>
   <p class="trouble" id="trouble" role="status"></p>
   <div class="tiles">
@@ -72,7 +87,7 @@ footer{color:var(--ink2);font-size:12px;text-align:center;padding:10px}
     <div class="tile"><div class="label" data-t>Download</div><div class="figure" id="t-down">–</div><div class="small" id="t-top">bytes a second</div></div>
     <div class="tile"><div class="label" data-t>Upload</div><div class="figure" id="t-up">–</div><div class="small">bytes a second</div></div>
   </div>
-  <div class="bar" role="group" aria-label="Span" data-t-label>
+  <div class="bar" role="group" aria-label="Period shown" data-t-label>
     <button data-span="600" aria-pressed="true" data-t>Live</button>
     <button data-span="3600" data-t>1 hour</button>
     <button data-span="86400" data-t>24 hours</button>
@@ -81,13 +96,25 @@ footer{color:var(--ink2);font-size:12px;text-align:center;padding:10px}
     <button data-span="31536000" data-t>1 year</button>
     <button id="zoom-in" aria-label="Zoom in" data-t-label>+</button>
     <button id="zoom-out" aria-label="Zoom out" data-t-label>−</button>
-    <span class="hint" data-t>Ctrl and scroll to zoom, drag to move, double-click to go back to live.</span>
+    <span class="hint" data-t>Hold Ctrl and scroll to zoom. Drag to move. Double-click to go back to live.</span>
   </div>
   <div id="charts"></div>
   <details><summary data-t>The readings as a table</summary><div id="table"></div></details>
+  <details id="diary"><summary data-t>Diary</summary>
+    <div class="bar" role="group" aria-label="Diary" data-t-label>
+      <button id="diary-earlier" data-t>Earlier</button>
+      <input id="diary-date" type="date" aria-label="Date" data-t-label>
+      <button id="diary-later" data-t>Later</button>
+      <button id="diary-day" aria-pressed="true" data-t>Day</button>
+      <button id="diary-month" aria-pressed="false" data-t>Month</button>
+    </div>
+    <p class="note" data-t>The log also keeps a diary of what changed. The diary holds the names of your computers and devices.</p>
+    <pre id="diary-text"></pre>
+  </details>
 </main>
 <div class="tip" id="tip"></div>
-<footer><span data-t>Taskbar System HUD · this page only reads</span><br><span id="machine"></span></footer>
+<footer><span data-t>Taskbar System HUD · this page shows readings and changes nothing</span><br><span id="machine"></span></footer>
 <script src="/page.js"></script>
+<script src="/again.js"></script>
 </body>
 </html>

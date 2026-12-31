@@ -402,8 +402,8 @@ pub fn place(gaps: &[Gap], height: i32, want: Want) -> (i32, Layout, u128) {
 
 /// Places the meters asked for. If they fit nowhere, they are tried without their named tiles, then the computers
 /// marked "small" are left off, then the others one at a time from the last listed, so that saving addresses never
-/// hides the whole bar; those left off are still in the panel. A computer is never left off for the sake of its tile
-/// (review033 F2). Gives the meters as they are shown.
+/// hides the whole bar; those left off are still in the panel. A computer is never left off for the sake of its tile.
+/// Gives the meters as they are shown.
 #[cfg(test)]
 pub fn place_some(gaps: &[Gap], height: i32, want: Want) -> (i32, Layout, Want) {
     place_some_at(gaps, height, want, Spot::Unchosen, 0)
@@ -420,7 +420,7 @@ pub fn place_at(gaps: &[Gap], height: i32, want: Want, spot: Spot, middle: i32) 
         Spot::Centre => ending(gaps.iter().find(|g| g.before_start)).or_else(|| {
             best(gaps, height, want).map(|(g, (layout, short, _))| {
                 let w = wide(layout, short);
-                ((middle - w / 2).clamp(g.from, (g.to - w).max(g.from)), layout, short)
+                (crate::within(middle - w / 2, g.from, g.to - w), layout, short)
             })
         }),
         Spot::Right => ending(gaps.iter().find(|g| g.beside_tray)),
@@ -432,7 +432,7 @@ pub fn place_at(gaps: &[Gap], height: i32, want: Want, spot: Spot, middle: i32) 
 pub fn place_some_at(gaps: &[Gap], height: i32, want: Want, spot: Spot, middle: i32) -> (i32, Layout, Want) {
     let all = want.modules.0;
     let own = all & Modules::ALL.0;
-    // This computer's meters stay when "small" ones are left off (review034 F1): only other computers make room.
+    // This computer's meters stay when "small" ones are left off: only other computers make room.
     let big = all & (!want.small | own);
     let theirs = |k: usize| big & (0b1111 << (OWN + 4 * k));
     let listed: Vec<usize> = (0..crate::pack::OTHERS).filter(|k| theirs(*k) != 0).collect();
@@ -462,9 +462,39 @@ pub fn place_some_at(gaps: &[Gap], height: i32, want: Want, spot: Spot, middle: 
 mod tests {
     use super::*;
 
-    /// review034 F1: this computer marked "small" never leaves the taskbar while other computers stay on it.
+    /// `clamp` ends the program when its two bounds cross. So it is only for bounds that are written in the source; one that
+    /// is worked out, such as from a screen, goes to `within`.
     #[test]
-    fn f1_this_computer_small_stays_on_the_taskbar() {
+    fn no_bound_that_is_worked_out_ends_the_program() {
+        assert_eq!([(5, 0, 9), (-5, 0, 9), (50, 0, 9), (5, 9, 0), (50, 9, 0)].map(|(n, low, high)| crate::within(n, low, high)), [5, 0, 9, 9, 9]);
+        assert!(crate::within(f64::NAN, 0.0, 1.0).is_nan() && crate::within(0.5, f64::NAN, f64::NAN) == 0.5);
+        let written = |bound: &str| {
+            let plain = ["crate::pack::", "as f64", "as i64", "as isize", "u16::MAX", "f32", "f64"].iter().fold(bound.to_string(), |b, known| b.replace(known, ""));
+            !plain.contains(|c: char| c.is_lowercase())
+        };
+        assert!(written("0.0, u16::MAX as f64") && written("0, (OTHERS - SLOTS) as isize") && !written("0, most") && !written("half, w - half"));
+        let (mut folders, mut seen) = (vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")], 0);
+        while let Some(folder) = folders.pop() {
+            for path in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (at, call) in text.match_indices(concat!(".cla", "mp(")) {
+                        let mut deep = 1;
+                        let bounds: String = text[at + call.len()..].chars().take_while(|c| { deep += (*c == '(') as i32 - (*c == ')') as i32; deep > 0 }).collect();
+                        assert!(written(&bounds), "{}: {bounds}", path.display());
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen > 30, "{seen}");
+    }
+
+    /// This computer marked "small" never leaves the taskbar while other computers stay on it.
+    #[test]
+    fn this_computer_small_stays_on_the_taskbar() {
         let others = crate::remote::bits(0) | crate::remote::bits(1);
         for room in (100..2000).step_by(2) {
             let free = gaps(&[(0, 410)], 410 + room);
@@ -476,9 +506,9 @@ mod tests {
         }
     }
 
-    /// review034 F14: "small" means without graphs, even with room to spare.
+    /// "small" means without graphs, even with room to spare.
     #[test]
-    fn f14_small_never_has_graphs() {
+    fn small_never_has_graphs() {
         let free = gaps(&[(0, 410)], 410 + 1200);
         let want = Want { modules: Modules(0b1111), warm: 0, graphs: true, tall: true, small: 0b1111, short: 0, mini: 0, named: true };
         let (_, layout, shown) = place_some(&free, 48, want);
@@ -545,10 +575,10 @@ mod tests {
         assert!(counts[0] < 2 && *counts.last().unwrap() > 4, "{counts:?}");
     }
 
-    /// review033 F2: a computer is never left off for the sake of its tile. Where the tiled meters do not fit, the same
+    /// A computer is never left off for the sake of its tile. Where the tiled meters do not fit, the same
     /// computers are shown untiled, as before the tiles.
     #[test]
-    fn f2_a_computer_is_not_left_off_for_its_tile() {
+    fn a_computer_is_not_left_off_for_its_tile() {
         let modules = Modules(0b1111 | crate::remote::bits(0) | crate::remote::gpu_bit(0));
         let warm = 1 << CPU | 1 << GPU | 1 << 4 | 1 << 6;
         for room in 300..900 {
@@ -790,7 +820,7 @@ mod tests {
         let small = bits(1) | bits(2);
         let want = Want { small, ..Want::of(all) };
         let fit = |room: i32| place_some(&gaps(&[], room), 48, want);
-        // With all the room there is, the small ones still have no graphs (review034 F14), nobody else goes short.
+        // With all the room there is, the small ones still have no graphs, nobody else goes short.
         let full = width(Layout::Full(GRAPH_MOST), want) + RESERVE;
         let (_, layout, w) = fit(full);
         assert_eq!((layout, w.short), (Layout::Full(GRAPH_MOST), small));

@@ -41,11 +41,12 @@ pub fn known(address: &str) -> Option<Vec<[u8; 6]>> {
 }
 
 /// Keeps what the local network says and what a computer that answers gives, in place of what was kept before, since
-/// another computer may have come to its address (review040w 6). Lets go of computers no longer listed.
-pub fn learn(address: &str, shared: Option<[u8; 6]>) {
+/// another computer may have come to its address. Lets go of computers no longer listed. `early` where only
+/// that computer's service answers, which never shares one.
+pub fn learn(address: &str, shared: Option<[u8; 6]>, early: bool) {
     let address = address.trim();
     let before = known(address);
-    let now = together(ask_network(address), shared).or_else(|| before.clone());
+    let now = from_now_on(before.clone(), together(ask_network(address), shared), early);
     let listed: Vec<String> = crate::remote::saved().iter().map(|w| w.address.trim().to_string()).collect();
     let mut all = KNOWN.lock().unwrap();
     let all = all.get_or_insert_default();
@@ -59,6 +60,16 @@ pub fn learn(address: &str, shared: Option<[u8; 6]>) {
         return;
     }
     let _ = crate::remote::save_text(SAVED, &encode(all));
+}
+
+/// What is kept after what is known now: that, or what was kept before where nothing is. While only the service answers, what
+/// was kept stays as long as nothing speaks against it, so that the one the meters shared is not lost.
+fn from_now_on(before: Option<Vec<[u8; 6]>>, now: Option<Vec<[u8; 6]>>, early: bool) -> Option<Vec<[u8; 6]>> {
+    let same = |kept: &Vec<[u8; 6]>| now.iter().flatten().all(|mac| kept.contains(mac));
+    if early && before.as_ref().is_some_and(same) {
+        return before;
+    }
+    now.or(before)
 }
 
 /// The two ways to know a computer's hardware address, each once.
@@ -126,8 +137,9 @@ fn signal(mac: &[u8; 6]) -> Vec<u8> {
 /// wake or it could be sent nowhere.
 pub fn send(address: &str) -> bool {
     let signals: Vec<Vec<u8>> = known(address).unwrap_or_default().iter().map(signal).collect();
-    let mut sent = false;
-    for (ip, mask) in networks() {
+    // A test sends nothing onto the network it runs on.
+    let mut sent = cfg!(test);
+    for (ip, mask) in if sent { Vec::new() } else { networks() } {
         let Ok(socket) = UdpSocket::bind((ip, 0)) else { continue };
         if socket.set_broadcast(true).is_err() {
             continue;
@@ -178,6 +190,13 @@ mod tests {
         assert_eq!(together(Some(a), Some(a)), Some(vec![a]));
         assert_eq!(together(Some(a), Some(b)), Some(vec![a, b]));
         assert_eq!((together(None, Some(b)), together(None, None)), (Some(vec![b]), None));
+        // The Wi-Fi's address by the network, and the cable's from the meters, which the service does not give.
+        let (both, one, other) = (Some(vec![a, b]), Some(vec![a]), Some(vec![[2, 0, 0, 0, 0, 9]]));
+        assert_eq!(from_now_on(both.clone(), one.clone(), true), both);
+        assert_eq!(from_now_on(both.clone(), None, true), both);
+        assert_eq!(from_now_on(both.clone(), one.clone(), false), one, "the meters no longer share it");
+        assert_eq!(from_now_on(both.clone(), other.clone(), true), other, "another computer is there now");
+        assert_eq!((from_now_on(None, one.clone(), true), from_now_on(both.clone(), None, false)), (one, both));
         assert!(decode("nas:1|not an address\n|00:01:02:03:04:05\nplain").is_empty());
         let ip = |t: &str| t.parse::<Ipv4Addr>().unwrap();
         assert!(on_one(ip("192.0.2.9"), ip("192.0.2.20"), ip("255.255.255.0")));

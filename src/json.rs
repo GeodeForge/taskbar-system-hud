@@ -1,5 +1,5 @@
-//! On Linux, the few calls of Windows' JSON reader that the connector makes, answered by serde_json, so that the
-//! connector is the same code on both systems.
+//! On Linux, the few calls of Windows' JSON reader that the connector and other.rs make, answered by serde_json, so that
+//! both are the same code on both systems.
 
 use serde_json::{Map, Value};
 
@@ -124,6 +124,31 @@ impl JsonObject {
     pub fn Size(&self) -> Result<u32> {
         Ok(self.0.len() as u32)
     }
+
+    #[allow(non_snake_case)]
+    pub fn GetNamedNumber(&self, name: &HSTRING) -> Result<f64> {
+        self.0.get(&name.0).and_then(Value::as_f64).ok_or(())
+    }
+
+    #[allow(non_snake_case)]
+    pub fn GetNamedString(&self, name: &HSTRING) -> Result<HSTRING> {
+        self.0.get(&name.0).and_then(Value::as_str).map(HSTRING::from).ok_or(())
+    }
+
+    #[allow(non_snake_case)]
+    pub fn GetNamedBoolean(&self, name: &HSTRING) -> Result<bool> {
+        self.0.get(&name.0).and_then(Value::as_bool).ok_or(())
+    }
+
+    #[allow(non_snake_case)]
+    pub fn GetNamedArray(&self, name: &HSTRING) -> Result<JsonArray> {
+        self.0.get(&name.0).and_then(Value::as_array).cloned().map(JsonArray).ok_or(())
+    }
+
+    #[allow(non_snake_case)]
+    pub fn GetNamedObject(&self, name: &HSTRING) -> Result<JsonObject> {
+        self.0.get(&name.0).and_then(Value::as_object).cloned().map(JsonObject).ok_or(())
+    }
 }
 
 #[allow(dead_code)]
@@ -136,5 +161,10 @@ impl JsonArray {
     #[allow(non_snake_case)]
     pub fn GetObjectAt(&self, at: u32) -> Result<JsonObject> {
         self.0.get(at as usize).and_then(Value::as_object).cloned().map(JsonObject).ok_or(())
+    }
+
+    #[allow(non_snake_case)]
+    pub fn GetStringAt(&self, at: u32) -> Result<HSTRING> {
+        self.0.get(at as usize).and_then(Value::as_str).map(HSTRING::from).ok_or(())
     }
 }

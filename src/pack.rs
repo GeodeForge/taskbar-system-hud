@@ -2,7 +2,12 @@
 //!
 //! A day that is still being written is a plain list, so that a power cut costs no more than the last entry.
 //! A finished day is packed: each value is written as its difference from the one before it, and an arithmetic
-//! coder that learns as it goes spends few bits on what it has come to expect.
+//! coder that learns as it goes spends few bits on what it has come to expect. Since version 7 a packed day says first
+//! which of its columns hold anything, and only those are written: most logs are of one computer, and the room for the
+//! sixteen others took ten times as long to read as its own columns.
+
+use crate::power::From;
+use std::sync::LazyLock;
 
 pub const STEP: i64 = 10;
 pub const ROWS: usize = (crate::dates::DAY_SECONDS / STEP) as usize;
@@ -11,13 +16,18 @@ pub const OTHERS: usize = 16;
 /// Each other computer's columns. Its GPU's highest second came in version 4 and goes last, so that a version-3 row,
 /// which held one other computer without it, is the first 22 columns of this version's row.
 pub const PER_OTHER: usize = 9;
-/// Since version 6 each other computer's count of processes, one column each, after all their other columns, so that
-/// a version-5 row is the first 158 columns of this version's.
-pub const COLUMNS: usize = COUNTS + OTHERS;
+/// Since version 6 each other computer's count of processes, one column each, after all their other columns, and since
+/// version 7 the watts each of them draws, after those.
+pub const COLUMNS: usize = OTHER_WATTS + OTHERS;
 /// Where the other computers' counts of processes begin.
 const COUNTS: usize = OWN_COLUMNS + OTHERS * PER_OTHER;
+/// Where the watts that the other computers draw begin.
+const OTHER_WATTS: usize = COUNTS + OTHERS;
 /// This computer's columns.
-pub const OWN_COLUMNS: usize = 14;
+pub const OWN_COLUMNS: usize = 15;
+/// This computer's columns in files before version 7, which had no watts. The other computers' columns came right after
+/// them, so a row of such a file is moved apart there (see `moved`).
+const OWN_BEFORE: usize = 14;
 /// The columns in a file of the first version, which had no count of processes.
 const FIRST_COLUMNS: usize = 13;
 /// The columns in a file of the second version, which had no other computer.
@@ -25,9 +35,11 @@ const SECOND_COLUMNS: usize = 14;
 /// The columns in a file of the third version, which had one other computer.
 const THIRD_COLUMNS: usize = 22;
 /// The columns in a file of the fourth version, which had four other computers.
-const FOURTH_COLUMNS: usize = OWN_COLUMNS + 4 * PER_OTHER;
+const FOURTH_COLUMNS: usize = OWN_BEFORE + 4 * PER_OTHER;
 /// The columns in a file of the fifth version, which had sixteen other computers and no count of their processes.
-const FIFTH_COLUMNS: usize = COUNTS;
+const FIFTH_COLUMNS: usize = OWN_BEFORE + OTHERS * PER_OTHER;
+/// The columns in a file of the sixth version, which had no watts.
+const SIXTH_COLUMNS: usize = FIFTH_COLUMNS + OTHERS;
 pub const NONE: u8 = 255;
 
 pub const CPU: usize = 0;
@@ -45,6 +57,8 @@ pub const UP_MOST: usize = 11;
 pub const TOP: usize = 12;
 /// How many programs were running, on the scale of `from_count`.
 pub const PROCESSES: usize = 13;
+/// The watts this computer drew, on the scale of `from_watts`. How the figure was made is a note (see power.rs).
+pub const WATTS: usize = 14;
 /// An other computer's figures, while its meters are shown beside this one's (see remote.rs), in the order of its
 /// columns. Its name is a note.
 pub const O_CPU: usize = 0;
@@ -58,20 +72,23 @@ pub const O_UP: usize = 7;
 pub const O_GPU_MOST: usize = 8;
 /// Its count of processes, kept apart from its other figures (see COLUMNS).
 pub const O_PROCESSES: usize = 9;
+/// The watts it drew, kept apart too.
+pub const O_WATTS: usize = 10;
 
 /// Other computer `k`'s column `c` (one of the O_ figures).
 pub const fn other_column(k: usize, c: usize) -> usize {
-    if c == O_PROCESSES {
-        COUNTS + k
-    } else {
-        OWN_COLUMNS + k * PER_OTHER + c
+    match c {
+        O_PROCESSES => COUNTS + k,
+        O_WATTS => OTHER_WATTS + k,
+        _ => OWN_COLUMNS + k * PER_OTHER + c,
     }
 }
 
 /// Which other computer a column belongs to, and which of its figures it holds.
 pub fn other_part(column: usize) -> Option<(usize, usize)> {
     match column {
-        c if (COUNTS..COLUMNS).contains(&c) => Some((c - COUNTS, O_PROCESSES)),
+        c if (OTHER_WATTS..COLUMNS).contains(&c) => Some((c - OTHER_WATTS, O_WATTS)),
+        c if (COUNTS..OTHER_WATTS).contains(&c) => Some((c - COUNTS, O_PROCESSES)),
         c if (OWN_COLUMNS..COUNTS).contains(&c) => Some(((c - OWN_COLUMNS) / PER_OTHER, (c - OWN_COLUMNS) % PER_OTHER)),
         _ => None,
     }
@@ -91,6 +108,7 @@ pub fn other_of(column: usize) -> Option<usize> {
         DOWN => Some(O_DOWN),
         UP => Some(O_UP),
         PROCESSES => Some(O_PROCESSES),
+        WATTS => Some(O_WATTS),
         _ => None,
     }
 }
@@ -128,16 +146,46 @@ pub fn other_names(day: &Day) -> Vec<[Option<&str>; OTHERS]> {
     found
 }
 
+/// Which columns hold a figure in any of the rows.
+fn in_use(rows: &[Option<Row>]) -> [bool; COLUMNS] {
+    // NONE has every bit set, so a column stays NONE only where every row has nothing.
+    let mut all = EMPTY;
+    for row in rows.iter().flatten() {
+        for (a, v) in all.iter_mut().zip(row) {
+            *a &= v;
+        }
+    }
+    all.map(|a| a != NONE)
+}
+
+/// The places for other computers that reported anything in a day. Most logs have none, and need no look at each row.
+pub fn places_in(day: &Day) -> Vec<usize> {
+    let used = in_use(&day.rows);
+    (0..OTHERS).filter(|k| (0..=O_WATTS).any(|c| used[other_column(*k, c)])).collect()
+}
+
 /// The names under which two places reported in the same row somewhere in the day: two computers left with one name,
 /// or one computer listed at two addresses. A computer moved to another place never reports from both at once.
 #[cfg_attr(unix, allow(dead_code))]
 pub fn doubled<'a>(day: &Day, names: &[[Option<&'a str>; OTHERS]]) -> Vec<&'a str> {
     let mut found: Vec<&'a str> = Vec::new();
+    let places = places_in(day);
+    if places.len() < 2 {
+        return found;
+    }
+    // The pairs of places with one name change only when a name does.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut before: Option<&[Option<&str>; OTHERS]> = None;
     for (row, names) in day.rows.iter().zip(names) {
         let Some(row) = row else { continue };
-        let there: Vec<&str> = (0..OTHERS).filter(|k| other_row(row, *k).is_some()).map(|k| names[k].unwrap_or("")).collect();
-        for (i, name) in there.iter().enumerate() {
-            if there[i + 1..].contains(name) && !found.contains(name) {
+        if before != Some(names) {
+            let same = |a: usize, b: usize| names[a].unwrap_or("") == names[b].unwrap_or("");
+            pairs = places.iter().enumerate().flat_map(|(i, a)| places[i + 1..].iter().map(|b| (*a, *b))).filter(|(a, b)| same(*a, *b)).collect();
+            before = Some(names);
+        }
+        for (a, b) in &pairs {
+            let name = names[*a].unwrap_or("");
+            if reported(row, *a) && reported(row, *b) && !found.contains(&name) {
                 found.push(name);
             }
         }
@@ -145,13 +193,21 @@ pub fn doubled<'a>(day: &Day, names: &[[Option<&'a str>; OTHERS]]) -> Vec<&'a st
     found
 }
 
+/// Whether the computer in a place reported anything in a row.
+fn reported(row: &Row, k: usize) -> bool {
+    let first = other_column(k, 0);
+    row[first..first + PER_OTHER].iter().any(|v| *v != NONE) || row[COUNTS + k] != NONE || row[OTHER_WATTS + k] != NONE
+}
+
 /// The name a place's computer is known by in a row: its own name, or, for a name two places reported under at once
 /// that day (see doubled), its name and its place's number, such as "raspberrypi (2)", in every row of the day, so the
-/// two are never merged, also while one is silent (review033 F1, review034 F2). A computer moved to another place keeps
+/// two are never merged, also while one is silent. A computer moved to another place keeps
 /// one name. None when the place holds nothing in the row.
 #[cfg_attr(unix, allow(dead_code))]
 pub fn shown_name(row: &Row, names: &[Option<&str>; OTHERS], k: usize, doubled: &[&str]) -> Option<String> {
-    other_row(row, k)?;
+    if !reported(row, k) {
+        return None;
+    }
     let name = names[k].unwrap_or("");
     Some(if doubled.contains(&name) { format!("{name} ({})", k + 1).trim_start().to_string() } else { name.to_string() })
 }
@@ -160,14 +216,23 @@ pub fn shown_name(row: &Row, names: &[Option<&str>; OTHERS], k: usize, doubled: 
 /// is the empty name.
 #[cfg_attr(unix, allow(dead_code))]
 pub fn shown_names(day: &Day) -> Vec<String> {
+    let places = places_in(day);
+    if places.is_empty() {
+        return Vec::new();
+    }
     let names = other_names(day);
     let twice = doubled(day, &names);
     let mut found: Vec<String> = Vec::new();
+    // A place's name changes seldom, so it is looked at once and not in each of a day's rows.
+    let mut said: [Option<Option<&str>>; OTHERS] = [None; OTHERS];
     for (i, row) in day.rows.iter().enumerate() {
         let Some(row) = row else { continue };
-        for k in 0..OTHERS {
-            if let Some(name) = shown_name(row, &names[i], k, &twice).filter(|n| !found.contains(n)) {
-                found.push(name);
+        for k in places.iter().copied().filter(|k| reported(row, *k)) {
+            if said[k] != Some(names[i][k]) {
+                said[k] = Some(names[i][k]);
+                if let Some(name) = shown_name(row, &names[i], k, &twice).filter(|n| !found.contains(n)) {
+                    found.push(name);
+                }
             }
         }
     }
@@ -220,17 +285,24 @@ fn shown_all(row: &Row, names: &[Option<&str>; OTHERS], doubled: &[&str]) -> [Op
 /// seldom within a day, so they are worked out again only when the names or the places that reported change.
 #[cfg_attr(unix, allow(dead_code))]
 pub fn views_of(day: &Day, who: &[Option<String>]) -> Vec<(Vec<Option<Own>>, Vec<Note>)> {
+    if who.iter().all(Option::is_none) {
+        return who.iter().map(|_| (day.rows.iter().map(|r| r.as_ref().map(own_part)).collect(), own_notes(day))).collect();
+    }
     let names = other_names(day);
     let twice = doubled(day, &names);
+    // The notes on a place's watts are put with its computer, also when that is found in another place later.
+    let mut kinds = Kinds::of(day);
+    let mut power: Vec<Vec<Note>> = vec![Vec::new(); who.len()];
     let mut views: Vec<Vec<Option<Own>>> = who.iter().map(|_| vec![None; day.rows.len()]).collect();
     let mut known: Option<([Option<&str>; OTHERS], u16, Vec<Option<usize>>)> = None;
     for (i, row) in day.rows.iter().enumerate() {
+        kinds.reach(i);
         let Some(row) = row else { continue };
-        let there = (0..OTHERS).fold(0u16, |m, k| m | ((other_row(row, k).is_some() as u16) << k));
+        let there = (0..OTHERS).fold(0u16, |m, k| m | ((reported(row, k) as u16) << k));
         let fresh = known.as_ref().is_none_or(|(n, t, _)| *n != names[i] || *t != there);
         if fresh {
             let shown = shown_all(row, &names[i], &twice);
-            // Every computer ticked, however many: the list holds every name a log ever had (review034 F6).
+            // Every computer ticked, however many: the list holds every name a log ever had.
             let mut places = vec![None; who.len()];
             for (j, w) in who.iter().enumerate() {
                 if let Some(name) = w {
@@ -245,22 +317,65 @@ pub fn views_of(day: &Day, who: &[Option<String>]) -> Vec<(Vec<Option<Own>>, Vec
                 None => Some(own_part(row)),
                 Some(_) => places[j].and_then(|k| other_row(row, k)).map(|r| own_part(&r)),
             };
+            if let (Some(_), Some(text)) = (w, places[j].filter(|k| row[other_column(*k, O_WATTS)] != NONE).and_then(|k| kinds.of_place(Some(k)))) {
+                let text = text.word();
+                if power[j].last().is_none_or(|n| n.text != text) {
+                    power[j].push(Note { row: i as u16, about: About::Power, text: text.to_string() });
+                }
+            }
         }
     }
     views
         .into_iter()
         .zip(who)
-        .map(|(rows, w)| {
+        .zip(power)
+        .map(|((rows, w), power)| {
             let notes = match w {
-                None => day.notes.iter().filter(|n| !matches!(n.about, About::Other(_))).cloned().collect(),
+                None => own_notes(day),
                 Some(name) if rows.iter().any(Option::is_some) => {
-                    [About::Cpu, About::Ram, About::Gpu, About::Net].map(|about| Note { row: 0, about, text: name.clone() }).into()
+                    [About::Cpu, About::Ram, About::Gpu, About::Net].map(|about| Note { row: 0, about, text: name.clone() }).into_iter().chain(power).collect()
                 }
                 Some(_) => Vec::new(),
             };
             (rows, notes)
         })
         .collect()
+}
+
+/// How each computer's watts were made, row by row, from a day's notes.
+pub struct Kinds<'a> {
+    notes: Vec<&'a Note>,
+    next: usize,
+    /// This computer's first, then those of the others' places.
+    now: [Option<From>; OTHERS + 1],
+}
+
+impl<'a> Kinds<'a> {
+    pub fn of(day: &'a Day) -> Kinds<'a> {
+        let mut notes: Vec<&Note> = day.notes.iter().filter(|n| matches!(n.about, About::Power | About::OtherPower(_))).collect();
+        notes.sort_by_key(|n| n.row);
+        Kinds { notes, next: 0, now: [None; OTHERS + 1] }
+    }
+
+    /// Goes on to a row. The rows are asked for in order.
+    pub fn reach(&mut self, row: usize) {
+        while let Some(note) = self.notes.get(self.next).filter(|n| n.row as usize <= row) {
+            let place = if let About::OtherPower(k) = note.about { k as usize + 1 } else { 0 };
+            self.now[place] = From::from_word(&note.text);
+            self.next += 1;
+        }
+    }
+
+    /// The way in which the watts in the row were made: this computer's for None, else those of a place.
+    pub fn of_place(&self, place: Option<usize>) -> Option<From> {
+        self.now[place.map_or(0, |k| k + 1)]
+    }
+}
+
+/// The notes about this computer.
+#[cfg_attr(unix, allow(dead_code))]
+fn own_notes(day: &Day) -> Vec<Note> {
+    day.notes.iter().filter(|n| !matches!(n.about, About::Other(_) | About::OtherPower(_))).cloned().collect()
 }
 
 /// Whether a column holds a temperature, a speed, a count or a share, whichever computer it is for.
@@ -273,9 +388,10 @@ pub fn is_rate(column: usize) -> bool {
     matches!(column, DOWN..=TOP) || matches!(other_part(column), Some((_, O_DOWN | O_UP)))
 }
 
-/// The column whose value in the same row says most about this one: the average, for a highest value. The first 22
-/// are as version 3 had them, so its packed days read alike.
-const BESIDE: [Option<usize>; COLUMNS] = {
+/// The column whose value in the same row says most about this one: the average, for a highest value. `own` is how many
+/// columns of this computer's come before the others': fewer in files before version 7, whose packed days read by the
+/// same guesses as they were written.
+const fn beside(own: usize) -> [Option<usize>; COLUMNS] {
     let mut beside = [None; COLUMNS];
     beside[CPU_MOST] = Some(CPU);
     beside[GPU_MOST] = Some(GPU);
@@ -283,12 +399,23 @@ const BESIDE: [Option<usize>; COLUMNS] = {
     beside[UP_MOST] = Some(UP);
     let mut k = 0;
     while k < OTHERS {
-        beside[other_column(k, O_CPU_MOST)] = Some(other_column(k, O_CPU));
-        beside[other_column(k, O_GPU_MOST)] = Some(other_column(k, O_GPU));
+        let first = own + k * PER_OTHER;
+        beside[first + O_CPU_MOST] = Some(first + O_CPU);
+        beside[first + O_GPU_MOST] = Some(first + O_GPU);
         k += 1;
     }
     beside
-};
+}
+const BESIDE: [Option<usize>; COLUMNS] = beside(OWN_COLUMNS);
+const BESIDE_BEFORE: [Option<usize>; COLUMNS] = beside(OWN_BEFORE);
+
+/// A row of a file before version 7, its columns put where this version has them.
+fn moved(old: &Row) -> Row {
+    let mut row = EMPTY;
+    row[..OWN_BEFORE].copy_from_slice(&old[..OWN_BEFORE]);
+    row[OWN_COLUMNS..OTHER_WATTS].copy_from_slice(&old[OWN_BEFORE..SIXTH_COLUMNS]);
+    row
+}
 
 pub type Row = [u8; COLUMNS];
 // A listed row gives its length in one byte.
@@ -298,9 +425,11 @@ pub const EMPTY: Row = [NONE; COLUMNS];
 const MAGIC: &[u8; 4] = b"HUDL";
 /// Version 2 added the count of processes, version 3 one other computer's figures, version 4 up to four other
 /// computers, version 5 up to sixteen, with each listed row cut after its last figure, so that a day being written
-/// does not grow with the computers that are not there; version 6 the other computers' counts of processes. Older
-/// files are still read.
-const VERSION: u8 = 6;
+/// does not grow with the computers that are not there; version 6 the other computers' counts of processes; version
+/// 7 the watts each computer draws, and a packed day that holds only the columns in use. Older files are still read.
+const VERSION: u8 = 7;
+/// The bytes in which a packed day says which of its columns are in use, a bit for each.
+const MASK: usize = COLUMNS.div_ceil(8);
 const LIST: u8 = 0;
 const PACKED: u8 = 1;
 const HEADER: usize = 10;
@@ -318,11 +447,15 @@ pub enum About {
     /// The name of other computer `k`, whose figures are in the row. Written as byte 4 + k, so version 3's one other
     /// computer is the first.
     Other(u8),
+    /// How this computer's watts were made (see power::From), since version 7.
+    Power,
+    /// How other computer `k`'s were.
+    OtherPower(u8),
 }
 
 impl About {
     /// How many there are, for the lists that keep one of each.
-    pub const COUNT: usize = 4 + OTHERS;
+    pub const COUNT: usize = 5 + 2 * OTHERS;
 
     pub fn index(self) -> usize {
         match self {
@@ -331,6 +464,8 @@ impl About {
             About::Ram => 2,
             About::Net => 3,
             About::Other(k) => 4 + k as usize,
+            About::Power => 4 + OTHERS,
+            About::OtherPower(k) => 5 + OTHERS + k as usize,
         }
     }
 
@@ -340,7 +475,9 @@ impl About {
             1 => About::Gpu,
             2 => About::Ram,
             3 => About::Net,
-            i if i < About::COUNT => About::Other((i - 4) as u8),
+            i if i < 4 + OTHERS => About::Other((i - 4) as u8),
+            i if i == 4 + OTHERS => About::Power,
+            i if i < About::COUNT => About::OtherPower((i - 5 - OTHERS) as u8),
             _ => return None,
         })
     }
@@ -419,11 +556,13 @@ impl Day {
             3 => THIRD_COLUMNS,
             4 => FOURTH_COLUMNS,
             5 => FIFTH_COLUMNS,
+            6 => SIXTH_COLUMNS,
             VERSION => COLUMNS,
             _ => return None,
         };
         // Since version 5 a listed row says how many of its columns follow.
         let cut = header[4] >= 5;
+        let before = header[4] < 7;
         if &header[..4] != MAGIC {
             return None;
         }
@@ -432,14 +571,14 @@ impl Day {
         match header[5] {
             LIST => {
                 let mut sound = HEADER;
-                while day.read_entry(&mut rest, columns, cut).is_some() {
+                while day.read_entry(&mut rest, columns, cut, before).is_some() {
                     sound = file.len() - rest.bytes.len();
                 }
                 day.notes.sort_by_key(|n| n.row);
                 Some((day, sound))
             }
             PACKED => {
-                day.unpack(&mut rest, columns)?;
+                day.unpack(&mut rest, before.then_some(columns))?;
                 Some((day, file.len()))
             }
             _ => None,
@@ -465,17 +604,18 @@ impl Day {
         file
     }
 
-    fn read_entry(&mut self, from: &mut Reader, columns: usize, cut: bool) -> Option<()> {
+    fn read_entry(&mut self, from: &mut Reader, columns: usize, cut: bool, before: bool) -> Option<()> {
         match from.take(1)?[0] {
             ROW => {
                 let row = from.number()? as usize;
+                let most = columns;
                 let columns = if cut { from.take(1)?[0] as usize } else { columns };
-                if columns > COLUMNS {
+                if columns > most {
                     return None;
                 }
                 let mut values = EMPTY;
                 values[..columns].copy_from_slice(from.take(columns)?);
-                *self.rows.get_mut(row)? = Some(values);
+                *self.rows.get_mut(row)? = Some(if before { moved(&values) } else { values });
             }
             NOTE if self.notes.len() < MOST_NOTES => self.notes.push(from.note()?),
             _ => return None,
@@ -490,8 +630,14 @@ impl Day {
         for note in notes {
             push_note(&mut body, note);
         }
+        let used = in_use(&self.rows);
+        let mut mask = [0u8; MASK];
+        for c in (0..COLUMNS).filter(|c| used[*c]) {
+            mask[c / 8] |= 1 << (c % 8);
+        }
+        body.extend(mask);
         let mut coder = Encoder::new();
-        let mut model = Model::new(COLUMNS);
+        let mut model = Model::new((0..COLUMNS).filter(|c| used[*c]));
         for row in &self.rows {
             model.row(row.unwrap_or(EMPTY), row.is_some(), &mut coder);
         }
@@ -502,7 +648,8 @@ impl Day {
         file
     }
 
-    fn unpack(&mut self, from: &mut Reader, columns: usize) -> Option<()> {
+    /// `before` is how many columns a file before version 7 has, all of them packed.
+    fn unpack(&mut self, from: &mut Reader, before: Option<usize>) -> Option<()> {
         let expected = u32::from_le_bytes(from.take(4)?.try_into().ok()?);
         if checksum(from.bytes) != expected {
             return None;
@@ -510,10 +657,23 @@ impl Day {
         for _ in 0..from.number()? {
             self.notes.push(from.note()?);
         }
+        let mut model = match before {
+            Some(columns) => Model::before(columns),
+            None => {
+                let mask = from.take(MASK)?;
+                let used = |c: usize| mask[c / 8] >> (c % 8) & 1 == 1;
+                if (COLUMNS..MASK * 8).any(used) {
+                    return None;
+                }
+                Model::new((0..COLUMNS).filter(|c| used(*c)))
+            }
+        };
         let mut coder = Decoder::new(from.bytes);
-        let mut model = Model::new(columns);
         for row in &mut self.rows {
             *row = model.row(EMPTY, false, &mut coder);
+        }
+        if before.is_some() {
+            self.rows.iter_mut().flatten().for_each(|row| *row = moved(row));
         }
         Some(())
     }
@@ -575,18 +735,46 @@ impl Chance {
     const EVEN: Chance = Chance { one: 1 << 15, seen: 0 };
     const MEMORY: u16 = 250;
 
+    /// Moves towards what was seen, by 2 / (2 seen + 3) of the way.
     fn learn(&mut self, bit: bool) {
-        let target = if bit { u16::MAX as i32 } else { 0 };
-        let step = (target - self.one as i32) * 2 / (2 * self.seen as i32 + 3);
-        self.one = (self.one as i32 + step) as u16;
+        let part = LEARN[self.seen as usize & 0xff];
+        let step = |way: u16| ((way as u64 * 2 * part) >> 32) as u16;
+        if bit {
+            self.one += step(u16::MAX - self.one);
+        } else {
+            self.one -= step(self.one);
+        }
         self.seen = (self.seen + 1).min(Chance::MEMORY);
     }
 }
 
+/// Dividing takes most of the time that a day needs, so the divisors, of which there are few, are kept as factors, large
+/// enough that each result is the same to the last bit as the division's (test the_factors_divide_exactly): a file reads
+/// only if every one of them is.
+const LEARN: [u64; 256] = {
+    let mut parts = [0; 256];
+    let mut seen = 0;
+    while seen < 256 {
+        parts[seen] = (1u64 << 32).div_ceil(2 * seen as u64 + 3);
+        seen += 1;
+    }
+    parts
+};
+/// By how much two chances have seen together (see `guess`), 271 at most.
+const SHARE: [u64; 272] = {
+    let mut parts = [0; 272];
+    let mut seen = 1;
+    while seen < 272 {
+        parts[seen] = (1u64 << 40).div_ceil(seen as u64);
+        seen += 1;
+    }
+    parts
+};
+
 /// Codes one bit by two chances at once. The one that has seen more counts for more, and `fine` counts extra.
 fn guess(bit: bool, broad: &mut Chance, fine: &mut Chance, coder: &mut impl Coder) -> bool {
     let (a, b) = (broad.seen.min(30) as u64 + 1, fine.seen.min(60) as u64 * 4);
-    let one = (broad.one as u64 * a + fine.one as u64 * b) / (a + b);
+    let one = ((broad.one as u64 * a + fine.one as u64 * b) * SHARE[(a + b) as usize]) >> 40;
     let bit = coder.bit(bit, (one as u32).clamp(48, 65_536 - 48));
     broad.learn(bit);
     fine.learn(bit);
@@ -703,27 +891,37 @@ const fn young() -> Tree {
 
 /// What has been learned about each column, and the row before.
 struct Model {
-    /// How many columns the file has; the rest stay empty.
-    columns: usize,
+    /// A file from before version 7, whose steps are written bit by bit (see `symbol` and `short`).
+    old: bool,
     there: [Chance; 2],
     was_there: bool,
-    broad: Vec<Tree>,
-    fine: Vec<Tree>,
+    /// The columns that the file holds; the rest stay empty.
+    parts: Vec<Part>,
     before: Row,
-    mood: [usize; COLUMNS],
+}
+
+struct Part {
+    column: usize,
+    beside: Option<usize>,
+    mood: usize,
+    broad: Tree,
+    fine: [Tree; MOODS],
 }
 
 impl Model {
-    fn new(columns: usize) -> Model {
-        Model {
-            columns,
-            there: [Chance::EVEN; 2],
-            was_there: false,
-            broad: vec![young(); COLUMNS],
-            fine: vec![[Chance::EVEN; 256]; COLUMNS * MOODS],
-            before: EMPTY,
-            mood: [0; COLUMNS],
-        }
+    fn new(columns: impl Iterator<Item = usize>) -> Model {
+        Model::by(columns, &BESIDE, false)
+    }
+
+    /// The model of a file from before version 7, whose first `columns` are all packed.
+    fn before(columns: usize) -> Model {
+        Model::by(0..columns, &BESIDE_BEFORE, true)
+    }
+
+    fn by(columns: impl Iterator<Item = usize>, beside: &[Option<usize>; COLUMNS], old: bool) -> Model {
+        let broad = if old { young() } else { [Chance::EVEN; 256] };
+        let part = |column| Part { column, beside: beside[column], mood: 0, broad, fine: [[Chance::EVEN; 256]; MOODS] };
+        Model { old, there: [Chance::EVEN; 2], was_there: false, parts: columns.map(part).collect(), before: EMPTY }
     }
 
     fn row(&mut self, mut row: Row, there: bool, coder: &mut impl Coder) -> Option<Row> {
@@ -734,13 +932,14 @@ impl Model {
         if !there {
             return None;
         }
-        for c in 0..self.columns {
-            let guess = BESIDE[c].map_or(self.before[c], |b| row[b]);
-            let step = fold(row[c].wrapping_sub(guess));
-            let step = symbol(step, &mut self.broad[c], &mut self.fine[c * MOODS + self.mood[c]], coder);
-            row[c] = guess.wrapping_add(unfold(step));
+        for part in &mut self.parts {
+            let guess = part.beside.map_or(self.before[part.column], |b| row[b]);
+            let step = fold(row[part.column].wrapping_sub(guess));
+            let (broad, fine) = (&mut part.broad, &mut part.fine[part.mood]);
+            let step = if self.old { symbol(step, broad, fine, coder) } else { short(step, broad, fine, coder) };
+            row[part.column] = guess.wrapping_add(unfold(step));
             // How far the last steps went says how far the next one may go.
-            self.mood[c] = (self.mood[c] + size(step) + 1) / 2;
+            part.mood = (part.mood + size(step) + 1) / 2;
         }
         self.before = row;
         Some(row)
@@ -763,6 +962,26 @@ fn size(step: u8) -> usize {
 fn symbol(value: u8, broad: &mut Tree, fine: &mut Tree, coder: &mut impl Coder) -> u8 {
     let mut node = 1usize;
     for i in (0..8).rev() {
+        let bit = guess(value >> i & 1 == 1, &mut broad[node], &mut fine[node], coder);
+        node = node * 2 + bit as usize;
+    }
+    node as u8
+}
+
+/// The same since version 7: first how many bits the step has, counted up from none, and then those under its highest.
+/// Most steps are none or small, so most take one bit or two in place of eight, which is most of the time a day needs.
+fn short(value: u8, broad: &mut Tree, fine: &mut Tree, coder: &mut impl Coder) -> u8 {
+    const SIZES: usize = 128;
+    let long = 8 - value.leading_zeros() as usize;
+    let mut bits = 0;
+    while bits < 8 && guess(long > bits, &mut broad[SIZES + bits], &mut fine[SIZES + bits], coder) {
+        bits += 1;
+    }
+    if bits == 0 {
+        return 0;
+    }
+    let mut node = 1usize;
+    for i in (0..bits - 1).rev() {
         let bit = guess(value >> i & 1 == 1, &mut broad[node], &mut fine[node], coder);
         node = node * 2 + bit as usize;
     }
@@ -793,26 +1012,38 @@ pub fn from_rate(bytes_per_second: f64) -> u8 {
 }
 
 pub fn to_rate(v: u8) -> f64 {
-    ((v as f64 / 9.0).exp2() - 1.0) * 64.0
+    static RATES: LazyLock<[f64; 256]> = LazyLock::new(|| std::array::from_fn(|v| ((v as f64 / 9.0).exp2() - 1.0) * 64.0));
+    RATES[v as usize]
 }
+
 /// Sixteen steps to every doubling: right to about 2.2% from one process to more than 400,000.
-/// Twenty-four steps to every doubling: right to about 1.5% from one process to more than ten thousand.
 pub fn from_count(count: f64) -> u8 {
     ((1.0 + count.max(0.0) / 8.0).log2() * 16.0).round().min(254.0) as u8
 }
 
 pub fn to_count(v: u8) -> f64 {
-    ((v as f64 / 16.0).exp2() - 1.0) * 8.0
+    static COUNTS: LazyLock<[f64; 256]> = LazyLock::new(|| std::array::from_fn(|v| ((v as f64 / 16.0).exp2() - 1.0) * 8.0));
+    COUNTS[v as usize]
+}
+
+/// Twenty-one steps to every doubling: right to 1.7% from 10 W up to more than 4,000 W, and to a tenth of a watt near 1 W.
+pub fn from_watts(watts: f64) -> u8 {
+    ((1.0 + watts.max(0.0)).log2() * 21.0).round().min(254.0) as u8
+}
+
+pub fn to_watts(v: u8) -> f64 {
+    static WATTS: LazyLock<[f64; 256]> = LazyLock::new(|| std::array::from_fn(|v| (v as f64 / 21.0).exp2() - 1.0));
+    WATTS[v as usize]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// review033 F1: the log window finds each of two computers that share a name, by the name and its place's number;
+    /// The log window finds each of two computers that share a name, by the name and its place's number;
     /// a computer moved to another place on a later day keeps its plain name.
     #[test]
-    fn f1_two_computers_with_one_name_are_each_shown() {
+    fn two_computers_with_one_name_are_each_shown() {
         let mut day = Day::new(20_000);
         let mut row = EMPTY;
         (row[other_column(0, O_CPU)], row[other_column(1, O_CPU)]) = (20, 180);
@@ -833,10 +1064,10 @@ mod tests {
         assert_eq!(other_view(moved, "nas").rows[5].unwrap()[CPU], 50);
     }
 
-    /// review034 F2: two computers that share a name keep their numbers all day, also in the rows where one of them is
+    /// Two computers that share a name keep their numbers all day, also in the rows where one of them is
     /// silent, so neither's rows go under the plain name.
     #[test]
-    fn f2_two_computers_with_one_name_keep_their_numbers_while_one_is_silent() {
+    fn two_computers_with_one_name_keep_their_numbers_while_one_is_silent() {
         let mut day = Day::new(20_000);
         for i in 0..200 {
             let mut row = EMPTY;
@@ -855,10 +1086,10 @@ mod tests {
         assert_eq!((count(&views[0].0), count(&views[1].0), count(&views[2].0)), (200, 100, 0));
     }
 
-    /// review034 F6: the log window's list holds every name a log ever had, so more than seventeen can be ticked; each
+    /// The log window's list holds every name a log ever had, so more than seventeen can be ticked; each
     /// still gets its rows.
     #[test]
-    fn f6_more_than_seventeen_ticked_each_get_their_rows() {
+    fn more_than_seventeen_ticked_each_get_their_rows() {
         let mut day = Day::new(20_000);
         let mut row = EMPTY;
         row[other_column(0, O_CPU)] = 20;
@@ -869,6 +1100,11 @@ mod tests {
         let views = views_of(&day, &who);
         assert_eq!(views.len(), 18);
         assert!(views[17].0[3].is_some());
+    }
+
+    /// A row's figures in the order that files before version 7 had.
+    fn as_before(row: &Row) -> [u8; SIXTH_COLUMNS] {
+        std::array::from_fn(|c| if c < OWN_BEFORE { row[c] } else { row[c - OWN_BEFORE + OWN_COLUMNS] })
     }
 
     struct Dice(u64);
@@ -909,7 +1145,7 @@ mod tests {
         }
         let empty = Day::new(-5);
         assert_eq!(Day::read(&empty.pack()).unwrap().0, empty);
-        assert!(empty.pack().len() < 120, "{}", empty.pack().len());
+        assert!(empty.pack().len() < 150, "{}", empty.pack().len());
     }
 
     #[test]
@@ -1015,7 +1251,7 @@ mod tests {
         assert_eq!(Day::read(&again).unwrap().0, day);
 
         let mut coder = Encoder::new();
-        let mut model = Model::new(FIRST_COLUMNS);
+        let mut model = Model::before(FIRST_COLUMNS);
         for i in 0..ROWS {
             let mut row = EMPTY;
             row[..FIRST_COLUMNS].copy_from_slice(&old);
@@ -1071,7 +1307,7 @@ mod tests {
         let (day, sound) = Day::read(&list).unwrap();
         assert_eq!(sound, list.len());
         let row = day.rows[5].unwrap();
-        assert_eq!(&row[..THIRD_COLUMNS], &old[..]);
+        assert_eq!((&as_before(&row)[..THIRD_COLUMNS], row[WATTS]), (&old[..], NONE));
         assert_eq!((row[other_column(0, O_CPU)], row[other_column(0, O_UP)], row[other_column(0, O_GPU_MOST)]), (15, 22, NONE));
         assert!(row[other_column(1, 0)..].iter().all(|v| *v == NONE));
         assert_eq!(day.notes[0].about, About::Other(0));
@@ -1082,7 +1318,7 @@ mod tests {
 
         // Packed by version 3's model: the same 22 columns, with version 3's guesses for them.
         let mut coder = Encoder::new();
-        let mut model = Model::new(THIRD_COLUMNS);
+        let mut model = Model::before(THIRD_COLUMNS);
         for i in 0..ROWS {
             let mut row = EMPTY;
             row[..THIRD_COLUMNS].copy_from_slice(&old);
@@ -1097,8 +1333,8 @@ mod tests {
         packed.extend(body);
         let day = Day::read(&packed).unwrap().0;
         assert_eq!(day.rows.iter().flatten().count(), 2);
-        assert_eq!(&day.rows[8].unwrap()[..THIRD_COLUMNS], &old[..]);
-        assert!(day.rows[8].unwrap()[THIRD_COLUMNS..].iter().all(|v| *v == NONE));
+        assert_eq!(&as_before(&day.rows[8].unwrap())[..THIRD_COLUMNS], &old[..]);
+        assert!(as_before(&day.rows[8].unwrap())[THIRD_COLUMNS..].iter().all(|v| *v == NONE));
     }
 
     /// A version-4 file, as 0.3.0's test builds wrote it with four other computers in 50 columns, reads with them as
@@ -1117,15 +1353,15 @@ mod tests {
         let (day, sound) = Day::read(&listed).unwrap();
         assert_eq!(sound, listed.len());
         assert!(Day::is_older(&listed));
-        assert_eq!(&day.rows[7].unwrap()[..FOURTH_COLUMNS], &old[..]);
-        assert!(day.rows[7].unwrap()[FOURTH_COLUMNS..].iter().all(|v| *v == NONE));
+        assert_eq!(&as_before(&day.rows[7].unwrap())[..FOURTH_COLUMNS], &old[..]);
+        assert!(as_before(&day.rows[7].unwrap())[FOURTH_COLUMNS..].iter().all(|v| *v == NONE));
         assert_eq!(day.notes[0].about, About::Other(3));
         let again = day.list();
         assert!(!Day::is_older(&again));
         assert_eq!(Day::read(&again).unwrap().0, day);
         // Packed by version 4's model: the same 50 columns, with the same guesses for them.
         let mut coder = Encoder::new();
-        let mut model = Model::new(FOURTH_COLUMNS);
+        let mut model = Model::before(FOURTH_COLUMNS);
         for i in 0..ROWS {
             let mut row = EMPTY;
             row[..FOURTH_COLUMNS].copy_from_slice(&old);
@@ -1140,7 +1376,7 @@ mod tests {
         packed.extend(body);
         let day = Day::read(&packed).unwrap().0;
         assert_eq!(day.rows.iter().flatten().count(), 2);
-        assert_eq!(&day.rows[8].unwrap()[..FOURTH_COLUMNS], &old[..]);
+        assert_eq!(&as_before(&day.rows[8].unwrap())[..FOURTH_COLUMNS], &old[..]);
     }
 
     /// A version-5 file, as 0.3.0's test builds wrote it with sixteen other computers in 158 columns and no counts of
@@ -1159,13 +1395,13 @@ mod tests {
         let (day, sound) = Day::read(&listed).unwrap();
         assert_eq!(sound, listed.len());
         assert!(Day::is_older(&listed));
-        assert_eq!(&day.rows[7].unwrap()[..FIFTH_COLUMNS], &old[..]);
-        assert!(day.rows[7].unwrap()[FIFTH_COLUMNS..].iter().all(|v| *v == NONE));
+        assert_eq!(&as_before(&day.rows[7].unwrap())[..FIFTH_COLUMNS], &old[..]);
+        assert!(as_before(&day.rows[7].unwrap())[FIFTH_COLUMNS..].iter().all(|v| *v == NONE));
         let again = day.list();
         assert!(!Day::is_older(&again));
         assert_eq!(Day::read(&again).unwrap().0, day);
         let mut coder = Encoder::new();
-        let mut model = Model::new(FIFTH_COLUMNS);
+        let mut model = Model::before(FIFTH_COLUMNS);
         for i in 0..ROWS {
             let mut row = EMPTY;
             row[..FIFTH_COLUMNS].copy_from_slice(&old);
@@ -1180,20 +1416,25 @@ mod tests {
         packed.extend(body);
         let day = Day::read(&packed).unwrap().0;
         assert_eq!(day.rows.iter().flatten().count(), 2);
-        assert_eq!(&day.rows[8].unwrap()[..FIFTH_COLUMNS], &old[..]);
-        assert!(day.rows[8].unwrap()[FIFTH_COLUMNS..].iter().all(|v| *v == NONE));
+        assert_eq!(&as_before(&day.rows[8].unwrap())[..FIFTH_COLUMNS], &old[..]);
+        assert!(as_before(&day.rows[8].unwrap())[FIFTH_COLUMNS..].iter().all(|v| *v == NONE));
     }
 
-    /// A listed row is cut after its last figure, so this computer's row alone takes its own columns, not 174.
+    /// A listed row is cut after its last figure, so this computer's row alone takes its own columns, not 191.
     #[test]
     fn a_listed_row_holds_only_what_it_says() {
         let mut row = EMPTY;
         row[CPU] = 40;
         assert_eq!(Day::row_entry(3, &row).len(), 1 + 2 + 1 + 1);
         row[other_column(15, O_GPU_MOST)] = 9;
-        assert_eq!(Day::row_entry(3, &row).len(), 1 + 2 + 1 + FIFTH_COLUMNS);
+        assert_eq!(Day::row_entry(3, &row).len(), 1 + 2 + 1 + COUNTS);
         row[other_column(15, O_PROCESSES)] = 9;
+        assert_eq!(Day::row_entry(3, &row).len(), 1 + 2 + 1 + OTHER_WATTS);
+        row[other_column(15, O_WATTS)] = 9;
         assert_eq!(Day::row_entry(3, &row).len(), 1 + 2 + 1 + COLUMNS);
+        let mut own = EMPTY;
+        own[WATTS] = 9;
+        assert_eq!(Day::row_entry(3, &own).len(), 1 + 2 + 1 + OWN_COLUMNS);
         assert_eq!(Day::row_entry(3, &EMPTY).len(), 1 + 2 + 1);
         // A length beyond the row is damage, and the list ends there.
         let mut file = Day::begin(20_000);
@@ -1227,6 +1468,7 @@ mod tests {
                 (theirs(O_CPU), theirs(O_CPU_MOST), theirs(O_CPU_HEAT), theirs(O_RAM), theirs(O_GPU), theirs(O_GPU_MOST), theirs(O_GPU_HEAT), theirs(O_DOWN), theirs(O_UP))
             );
             assert_eq!((row[PROCESSES], row[GPU_MEMORY], row[TOP]), (theirs(O_PROCESSES), NONE, NONE));
+            assert_eq!(row[WATTS], theirs(O_WATTS));
             assert!(row[OWN_COLUMNS..].iter().all(|v| *v == NONE));
             assert_eq!(seen.rows[10].is_some(), k == 2);
             let name = format!("pc{k}");
@@ -1251,13 +1493,17 @@ mod tests {
         assert_eq!(other_part(other_column(3, O_GPU_MOST)), Some((3, O_GPU_MOST)));
         assert_eq!(other_part(PROCESSES), None);
         // The counts of processes come after every other computer's other columns, one each.
-        assert_eq!((other_column(0, O_PROCESSES), other_column(15, O_PROCESSES)), (FIFTH_COLUMNS, COLUMNS - 1));
+        assert_eq!((other_column(0, O_PROCESSES), other_column(15, O_PROCESSES)), (COUNTS, OTHER_WATTS - 1));
+        assert_eq!((other_column(0, O_WATTS), other_column(15, O_WATTS)), (OTHER_WATTS, COLUMNS - 1));
+        assert_eq!((other_part(other_column(7, O_WATTS)), other_of(WATTS)), (Some((7, O_WATTS)), Some(O_WATTS)));
         assert_eq!(other_part(other_column(7, O_PROCESSES)), Some((7, O_PROCESSES)));
         assert_eq!(other_part(other_column(15, O_GPU_MOST)), Some((15, O_GPU_MOST)));
         assert!(!is_rate(other_column(7, O_PROCESSES)) && !is_heat(other_column(7, O_PROCESSES)));
         assert_eq!(OTHERS, 16);
-        // A note about a seventeenth computer is not one this version knows.
-        assert_eq!(About::from_index(4 + OTHERS), None);
+        // The notes on how the watts were made follow those with the computers' names.
+        assert_eq!(About::from_index(4 + OTHERS), Some(About::Power));
+        assert_eq!(About::from_index(About::COUNT), None);
+        assert!((0..About::COUNT).all(|i| About::from_index(i).unwrap().index() == i));
         assert_eq!(About::all().count(), About::COUNT);
     }
 
@@ -1298,13 +1544,259 @@ mod tests {
     }
 }
 
+/// The log file's version 7.
+/// A made-up day of this computer and so many others, restless, with every figure there is. The slowest kind to read.
+#[cfg(test)]
+pub fn busy_day(listed: usize) -> Day {
+    let mut seed = 5u64;
+    let mut dice = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 40) as f64 / (1u64 << 24) as f64
+    };
+    let mut day = Day::new(0);
+    let mut busy = [0.1; OTHERS + 1];
+    for i in 0..ROWS {
+        for b in &mut busy {
+            if dice() < 0.004 {
+                *b = dice().powi(2);
+            }
+        }
+        let mut row = EMPTY;
+        for k in 0..=listed {
+            let load = busy[k] * 80.0 + dice() * 8.0;
+            let (most, heat, net) = (load + dice() * 10.0, 45.0 + load * 0.4, (if busy[k] > 0.5 { 4e6 } else { 3e4 }) * (0.3 + dice()));
+            let mut put = |own: usize, other: usize, v: u8| row[if k == 0 { own } else { other_column(k - 1, other) }] = v;
+            put(CPU, O_CPU, from_whole_percent(load));
+            put(CPU_MOST, O_CPU_MOST, from_whole_percent(most));
+            put(CPU_HEAT, O_CPU_HEAT, from_celsius(heat));
+            put(RAM, O_RAM, from_percent(45.0 + busy[k] * 10.0));
+            put(GPU, O_GPU, from_whole_percent(load * 0.7));
+            put(GPU_MOST, O_GPU_MOST, from_whole_percent(most * 0.8));
+            put(GPU_HEAT, O_GPU_HEAT, from_celsius(heat - 8.0));
+            put(DOWN, O_DOWN, from_rate(net));
+            put(UP, O_UP, from_rate(net / 12.0));
+            put(PROCESSES, O_PROCESSES, from_count(240.0 + busy[k] * 40.0 + (dice() * 6.0).floor()));
+            put(WATTS, O_WATTS, from_watts(35.0 + load * 0.9 + dice() * 3.0));
+        }
+        day.rows[i] = Some(row);
+    }
+    day.notes.extend((0..listed as u8).map(|k| Note { row: 0, about: About::Other(k), text: format!("pc{k}") }));
+    day.notes.push(Note { row: 0, about: About::Power, text: "chips".into() });
+    day.notes.extend((0..listed as u8).map(|k| Note { row: 0, about: About::OtherPower(k), text: "chips".into() }));
+    day
+}
+
+#[cfg(test)]
+mod seventh {
+    use super::*;
+
+    /// A day of this computer and `others` others, as version 6 had them, on made-up readings.
+    fn made(others: usize) -> Vec<Option<Row>> {
+        let mut dice = 7u64;
+        let mut roll = |sides: u64| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 33) % sides
+        };
+        let mut now = EMPTY;
+        let row = |_| {
+            for c in (0..14).chain((0..others).flat_map(|k| (14 + k * 9..23 + k * 9).chain([158 + k]))) {
+                let old = if now[c] == NONE { 60 } else { now[c] };
+                now[c] = match roll(8) {
+                    0..=3 => old,
+                    4 => old.saturating_sub(1),
+                    5 => (old + 1).min(250),
+                    6 => old.saturating_sub(roll(12) as u8),
+                    _ => old.saturating_add(roll(12) as u8).min(250),
+                };
+            }
+            (roll(50) != 0).then_some(now)
+        };
+        (0..ROWS).map(row).collect()
+    }
+
+    /// A packed file as version 6 wrote it: all of its 174 columns, by its guesses.
+    fn sixth(rows: &[Option<Row>]) -> Vec<u8> {
+        let mut coder = Encoder::new();
+        let mut model = Model::before(SIXTH_COLUMNS);
+        for row in rows {
+            model.row(row.unwrap_or(EMPTY), row.is_some(), &mut coder);
+        }
+        let mut body = 0u16.to_le_bytes().to_vec();
+        body.extend(coder.finish());
+        let mut packed = MAGIC.to_vec();
+        packed.extend([6, PACKED]);
+        packed.extend(20_805i32.to_le_bytes());
+        packed.extend(checksum(&body).to_le_bytes());
+        packed.extend(body);
+        packed
+    }
+
+    /// The lengths and sums are those of the files that version 6's own program packed from the same rows, so the files
+    /// read here are its files to the last byte. One bit coded otherwise would lose the rest of such a day.
+    #[test]
+    fn a_day_packed_by_version_6_reads_the_same() {
+        for (others, length, sum) in [(0, 64_717, 0x2a24_6594u32), (3, 179_648, 0x434d_2a1b), (16, 676_130, 0x1b14_8762)] {
+            let rows = made(others);
+            let file = sixth(&rows);
+            assert_eq!((file.len(), checksum(&file)), (length, sum), "{others} others");
+            let (day, _) = Day::read(&file).unwrap();
+            assert!(day.rows.iter().zip(&rows).all(|(new, old)| *new == old.as_ref().map(moved)));
+            assert_eq!(places_in(&day), (0..others).collect::<Vec<_>>());
+            assert!(Day::is_older(&file));
+            let again = day.pack();
+            assert_eq!((again[4], Day::read(&again).unwrap().0 == day), (7, true));
+        }
+    }
+
+    #[test]
+    fn a_list_of_version_6_reads_and_is_written_out_again() {
+        let mut file = MAGIC.to_vec();
+        file.extend([6, LIST]);
+        file.extend(20_000i32.to_le_bytes());
+        let old: Vec<u8> = (0..SIXTH_COLUMNS).map(|v| (v % 250) as u8 + 1).collect();
+        file.push(ROW);
+        file.extend(7u16.to_le_bytes());
+        file.push(SIXTH_COLUMNS as u8);
+        file.extend(&old);
+        // A row of one computer is cut after its own columns.
+        file.extend([ROW, 8, 0, OWN_BEFORE as u8]);
+        file.extend(&old[..OWN_BEFORE]);
+        let (day, sound) = Day::read(&file).unwrap();
+        assert_eq!(sound, file.len());
+        let row = day.rows[7].unwrap();
+        assert_eq!((row[PROCESSES], row[WATTS]), (old[13], NONE));
+        assert_eq!((row[other_column(0, O_CPU)], row[other_column(15, O_GPU_MOST)]), (old[14], old[157]));
+        assert_eq!((row[other_column(0, O_PROCESSES)], row[other_column(15, O_PROCESSES)], row[other_column(0, O_WATTS)]), (old[158], old[173], NONE));
+        assert!(day.rows[8].unwrap()[WATTS..].iter().all(|v| *v == NONE));
+        let again = day.list();
+        assert!(Day::is_older(&file) && !Day::is_older(&again));
+        assert_eq!(Day::read(&again).unwrap().0, day);
+    }
+
+    /// Only the columns that hold something are packed: the others cost neither time nor room, whichever they are.
+    #[test]
+    fn a_packed_day_holds_only_the_columns_in_use() {
+        let mut day = Day::new(20_000);
+        for (i, row) in day.rows.iter_mut().enumerate() {
+            let mut r = EMPTY;
+            (r[CPU], r[WATTS], r[other_column(15, O_WATTS)]) = ((i % 90) as u8, (i % 7) as u8 + 120, 100);
+            *row = Some(r);
+        }
+        // One figure in one row is enough for a column.
+        day.rows[4000].as_mut().unwrap()[other_column(3, O_RAM)] = 0;
+        let file = day.pack();
+        let mask = &file[HEADER + 4 + 2..][..MASK];
+        let used: Vec<usize> = (0..MASK * 8).filter(|c| mask[c / 8] >> (c % 8) & 1 == 1).collect();
+        assert_eq!(used, [CPU, WATTS, other_column(3, O_RAM), other_column(15, O_WATTS)]);
+        assert_eq!(Day::read(&file).unwrap().0, day);
+        // A column that this version does not have is not one it can leave out unsaid.
+        let mut later = file.clone();
+        later[HEADER + 4 + 2 + MASK - 1] |= 0x80;
+        let sum = checksum(&later[HEADER + 4..]).to_le_bytes();
+        later[HEADER..HEADER + 4].copy_from_slice(&sum);
+        assert_eq!(Day::read(&later), None);
+    }
+
+    #[test]
+    fn the_factors_divide_exactly() {
+        for seen in 0..=Chance::MEMORY as u64 {
+            for way in 0..=u16::MAX as u64 {
+                assert_eq!(way * 2 * LEARN[seen as usize] >> 32, way * 2 / (2 * seen + 3), "{way} by {seen}");
+            }
+        }
+        // The sum of two chances weighed by what they have seen is never more than the greatest chance by all of it.
+        for d in 1..=271u64 {
+            // The first and the last of each run with one result: those between them have it too.
+            for result in 0..u16::MAX as u64 {
+                for n in [result * d, result * d + d - 1] {
+                    assert_eq!(n * SHARE[d as usize] >> 40, result, "{n} by {d}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_watt_and_a_thousand_both_read_well() {
+        assert_eq!(to_watts(from_watts(0.0)), 0.0);
+        for w in [1.0, 2.5, 6.0, 15.0, 62.0, 240.0, 1500.0, 4000.0] {
+            let back = to_watts(from_watts(w));
+            assert!((back - w).abs() <= 0.017 * (w + 1.0), "{w} W came back {back:.2}");
+        }
+        assert!(from_watts(1e9) < NONE && from_watts(-5.0) == 0);
+    }
+
+    /// How a computer's watts were made goes with the computer, whichever place it was in, and with no other.
+    #[test]
+    fn the_notes_on_the_watts_follow_the_computer() {
+        let mut day = Day::new(20_000);
+        let note = |row, about, text: &str| Note { row, about, text: text.into() };
+        for i in 0..40 {
+            let mut row = EMPTY;
+            row[WATTS] = 90;
+            // The computer moves from the first place to the third at row 20; another takes the first.
+            row[other_column(if i < 20 { 0 } else { 2 }, O_WATTS)] = 100;
+            if i >= 20 {
+                row[other_column(0, O_WATTS)] = 50;
+            }
+            day.rows[i] = Some(row);
+        }
+        day.notes = vec![
+            note(0, About::Power, "chips"),
+            note(0, About::Other(0), "nas"),
+            note(0, About::OtherPower(0), "whole"),
+            note(10, About::OtherPower(0), "chips"),
+            note(20, About::Other(0), "pi"),
+            note(20, About::OtherPower(0), "load"),
+            note(20, About::Other(2), "nas"),
+            note(20, About::OtherPower(2), "whole"),
+        ];
+        let views = views_of(&day, &[None, Some("nas".into()), Some("pi".into())]);
+        let power = |i: usize| -> Vec<(u16, &str)> { views[i].1.iter().filter(|n| n.about == About::Power).map(|n| (n.row, n.text.as_str())).collect() };
+        assert_eq!(power(0), [(0, "chips")]);
+        assert_eq!(power(1), [(0, "whole"), (10, "chips"), (20, "whole")]);
+        assert_eq!(power(2), [(20, "load")]);
+        assert!(views[0].1.iter().all(|n| !matches!(n.about, About::Other(_) | About::OtherPower(_))));
+        assert_eq!((views[1].0[5].unwrap()[WATTS], views[1].0[25].unwrap()[WATTS], views[2].0[25].unwrap()[WATTS]), (100, 100, 50));
+        assert_eq!(Day::read(&day.pack()).unwrap().0, day);
+    }
+
+    #[test]
+    #[ignore = "measures; run with --release --ignored --nocapture"]
+    fn live_speed() {
+        // DAYS names packed files of version 6 to read in place of made-up ones, with semicolons between.
+        let real = std::env::var("DAYS").unwrap_or_default();
+        let real: Vec<Vec<u8>> = real.split(';').filter(|f| !f.is_empty()).map(|f| std::fs::read(f).unwrap()).collect();
+        let files = if real.is_empty() { [0, 3, 16].map(|others| sixth(&made(others))).into() } else { real };
+        for old in files {
+            let day = Day::read(&old).unwrap().0;
+            let new = day.pack();
+            let time = |file: &[u8]| {
+                let mut best = f64::MAX;
+                for _ in 0..9 {
+                    let at = std::time::Instant::now();
+                    assert!(Day::read(file).is_some());
+                    best = best.min(at.elapsed().as_secs_f64() * 1000.0);
+                }
+                best
+            };
+            let views = |who: &[Option<String>]| {
+                let at = std::time::Instant::now();
+                std::hint::black_box((shown_names(&day), views_of(&day, who)));
+                at.elapsed().as_secs_f64() * 1000.0
+            };
+            println!("{} others: version {} {} bytes, {:.1} ms; version 7 {} bytes, {:.1} ms; views {:.1} ms, of two {:.1} ms",
+                places_in(&day).len(), old[4], old.len(), time(&old), new.len(), time(&new), views(&[None]), views(&[None, Some(String::new())]));
+        }
+    }
+}
+
 #[cfg(test)]
 mod scale {
     use super::*;
 
     /// The count's scale reaches 40,000 processes and well beyond.
     #[test]
-    fn r3_process_count_tops_out() {
+    fn process_count_tops_out() {
         let top = to_count(254);
         println!("the highest count the log can hold: {top:.0}");
         for count in [12_000.0, 20_000.0, 40_000.0] {

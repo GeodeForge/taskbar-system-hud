@@ -5,9 +5,10 @@
 //! RAID has all its disks. Read on a thread of its own, every half minute for the space and the RAIDs and every ten
 //! minutes for the health, since asking Windows' storage service can take a second. On Linux the health comes from the
 //! helper, if the person has added it (linux/helper.rs). Shared at /now with
-//! the other figures, so another computer can show and watch them too. Not written to the log: the log's format 5
-//! is unchanged, and space changes slowly enough to be read live.
+//! the other figures, so another computer can show and watch them too. Not in the log's rows, whose
+//! format 5 is unchanged; the diary beside them (diary.rs) keeps what changes, and once a day the space.
 
+use crate::aside::{Aside, Each};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -130,6 +131,9 @@ impl Health {
 pub struct Disk {
     pub name: String,
     pub health: Health,
+    /// A short hash of the disk's own serial number, by which two of one model are told apart; 0 where it is not known.
+    /// It is too short to find the number from, or to know the disk by anywhere else.
+    pub tag: u16,
 }
 
 /// This computer's drives and disks, as last read.
@@ -162,7 +166,7 @@ impl Drives {
 }
 
 static LATEST: Mutex<Option<Drives>> = Mutex::new(None);
-const SPACE_EVERY: Duration = Duration::from_secs(30);
+pub const SPACE_EVERY: Duration = Duration::from_secs(30);
 const HEALTH_EVERY: u32 = 20;
 /// The most drives and disks kept, read or shared.
 pub const MOST: usize = 26;
@@ -217,22 +221,28 @@ pub fn limits_of(all: &[(String, Limits)], address: &str) -> Limits {
     all.iter().find(|l| l.0 == address.trim()).map(|l| l.1).unwrap_or_default()
 }
 
-/// A computer that is listed at another address keeps the limits set for it.
+/// The list was saved. A computer that is at another address now keeps the limits set for it, and those of one that is no
+/// longer listed are let go.
 #[cfg(windows)]
-pub fn move_limits(moved: &[(String, String)]) {
+pub fn move_limits(moved: &[(String, String)], listed: &[String]) {
     let mut all = saved_limits();
-    if carry(&mut all, moved) {
+    if carry(&mut all, moved, listed) {
         let _ = save_limits(&all);
     }
 }
 
+/// The same for whatever is kept by address (warn.rs has a choice that is). What was kept at the new address was another
+/// computer's, so it goes, also when the one that comes there has nothing kept; and so does what is kept for a computer that
+/// is not in the list any more, or the next one at its address would find it. What this computer has, which
+/// is kept without an address, stays. Says whether anything changed.
 #[cfg(windows)]
-fn carry(all: &mut Vec<(String, Limits)>, moved: &[(String, String)]) -> bool {
+pub fn carry<T: Copy + PartialEq>(all: &mut Vec<(String, T)>, moved: &[(String, String)], listed: &[String]) -> bool {
     let before = all.clone();
+    let stays = |address: &String| address.is_empty() || listed.iter().any(|l| l.trim() == address);
+    all.retain(|l| stays(&l.0) && !moved.iter().any(|(from, to)| l.0 == from.trim() || l.0 == to.trim()));
     for (from, to) in moved {
-        if let Some(limits) = before.iter().find(|l| l.0 == from.trim()).map(|l| l.1) {
-            all.retain(|l| l.0 != to.trim() && l.0 != from.trim());
-            all.push((to.trim().to_string(), limits));
+        if let Some(kept) = before.iter().find(|l| l.0 == from.trim()).map(|l| l.1) {
+            all.push((to.trim().to_string(), kept));
         }
     }
     *all != before
@@ -255,6 +265,19 @@ fn decode_limits(text: &str) -> Vec<(String, Limits)> {
     text.lines().filter_map(read).collect()
 }
 
+/// Asks each drive for its size and its free space.
+pub type Rooms = Each<Option<(u64, u64)>>;
+
+pub fn rooms() -> Rooms {
+    Each::new(Duration::from_secs(2), Duration::from_secs(60), room)
+}
+
+/// The same of one drive, asked straight.
+#[cfg(all(windows, test))]
+pub fn room_now(root: &str) -> Option<(u64, u64)> {
+    room(root)
+}
+
 pub fn start() {
     std::thread::spawn(|| {
         #[cfg(windows)]
@@ -262,16 +285,56 @@ pub fn start() {
             use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        let mut disks = Vec::new();
-        for round in 0u32.. {
+        let mut asked = Asked::default();
+        // A disk that hangs can hold up whoever asks for it, and then the others need a look the most.
+        let mut rooms = rooms();
+        let mut healths = Aside::start(Duration::from_secs(20), Duration::from_secs(300), || |()| health());
+        let mut raids = Aside::start(Duration::from_secs(5), Duration::from_secs(60), || |()| arrays());
+        loop {
             // On Linux the helper's findings are a small file to read, so they are taken each time.
-            if cfg!(unix) || round % HEALTH_EVERY == 0 {
-                disks = health();
+            if cfg!(unix) || asked.due() {
+                asked.take(healths.ask(()).flatten());
             }
-            *LATEST.lock().unwrap() = Some(Drives { drives: space(), disks: disks.clone(), arrays: arrays(), ..Default::default() });
+            let now = Drives { drives: space(&mut rooms), disks: asked.disks.clone(), arrays: raids.ask(()).unwrap_or_default(), ..Default::default() };
+            *LATEST.lock().unwrap() = Some(now);
             std::thread::sleep(SPACE_EVERY);
         }
     });
+}
+
+/// One round without asking the disks how they are, for the service before sign-in (early.rs): Windows does not let it ask.
+#[cfg(windows)]
+pub fn look_for_room(rooms: &mut Rooms) {
+    *LATEST.lock().unwrap() = Some(Drives { drives: space(rooms), ..Default::default() });
+}
+
+/// What the disks last said. When Windows' storage service gives no answer they are asked again at the next round, and
+/// what they said stands until then: a disk in trouble that is gone for a moment would be told as a new one after it.
+#[derive(Default)]
+struct Asked {
+    disks: Vec<Disk>,
+    missed: u32,
+    /// The rounds left until they are asked again.
+    wait: u32,
+}
+
+impl Asked {
+    const MISSED: u32 = 5;
+
+    /// Called at each round.
+    fn due(&mut self) -> bool {
+        self.wait = self.wait.saturating_sub(1);
+        self.wait == 0
+    }
+
+    fn take(&mut self, said: Option<Vec<Disk>>) {
+        self.missed = if said.is_some() { 0 } else { self.missed + 1 };
+        match said {
+            Some(disks) => (self.disks, self.wait) = (disks, HEALTH_EVERY),
+            None if self.missed < Self::MISSED => self.wait = 1,
+            None => (self.disks, self.wait) = (Vec::new(), HEALTH_EVERY),
+        }
+    }
 }
 
 /// A name fit to show and to write in JSON: letters, digits, spaces and the marks a drive's name or path holds, and
@@ -288,32 +351,40 @@ pub fn json(d: &Drives) -> String {
     let drives: Vec<String> =
         d.drives.iter().take(MOST).map(|x| format!(r#"{{"name":"{}","total":{},"free":{},"low":{}}}"#, name(&x.name), x.total, x.free, x.low(d.limits))).collect();
     let states = |list: &[Disk]| -> String {
+        let tag = |x: &Disk| if x.tag == 0 { String::new() } else { format!(r#","tag":{}"#, x.tag) };
         let each: Vec<String> =
-            list.iter().take(MOST).map(|x| format!(r#"{{"name":"{}","health":"{}"}}"#, name(&x.name), x.health.word())).collect();
+            list.iter().take(MOST).map(|x| format!(r#"{{"name":"{}","health":"{}"{}}}"#, name(&x.name), x.health.word(), tag(x))).collect();
         each.join(",")
     };
     format!(r#""drives":[{}],"disks":[{}],"arrays":[{}]"#, drives.join(","), states(&d.disks), states(&d.arrays))
 }
 
+/// The size and the free space of a fixed drive.
 #[cfg(windows)]
-fn space() -> Vec<Drive> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW};
+fn room(root: &str) -> Option<(u64, u64)> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW};
     const DRIVE_FIXED: u32 = 3;
+    let at = HSTRING::from(root);
+    if unsafe { GetDriveTypeW(&at) } != DRIVE_FIXED {
+        return None;
+    }
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe { GetDiskFreeSpaceExW(&at, Some(&mut free), Some(&mut total), None).ok()? };
+    Some((total, free))
+}
+
+#[cfg(windows)]
+fn space(rooms: &mut Rooms) -> Vec<Drive> {
+    use windows::Win32::Storage::FileSystem::GetLogicalDriveStringsW;
     let mut roots = [0u16; 256];
     let length = unsafe { GetLogicalDriveStringsW(Some(&mut roots)) } as usize;
     let mut found = Vec::new();
-    for root in roots[..length.min(roots.len())].split(|c| *c == 0).filter(|r| !r.is_empty()) {
-        let mut root = root.to_vec();
-        root.push(0);
-        let at = PCWSTR(root.as_ptr());
-        if unsafe { GetDriveTypeW(at) } != DRIVE_FIXED {
-            continue;
-        }
-        let (mut free, mut total) = (0u64, 0u64);
-        if unsafe { GetDiskFreeSpaceExW(at, Some(&mut free), Some(&mut total), None) }.is_ok() && total > 0 {
-            let name = String::from_utf16_lossy(&root[..root.len() - 1]).trim_end_matches('\\').to_string();
-            found.push(Drive { name, total, free });
+    let there: Vec<String> = roots[..length.min(roots.len())].split(|c| *c == 0).filter(|r| !r.is_empty()).map(String::from_utf16_lossy).collect();
+    rooms.keep(|place| there.iter().any(|t| t == place));
+    for root in there {
+        if let Some((total, free)) = rooms.ask(&root).flatten().filter(|s| s.0 > 0) {
+            found.push(Drive { name: root.trim_end_matches('\\').to_string(), total, free });
         }
         if found.len() >= MOST {
             break;
@@ -322,10 +393,36 @@ fn space() -> Vec<Drive> {
     found
 }
 
-/// Each physical disk's own word on its health, from Windows' storage service (MSFT_PhysicalDisk, which needs no
-/// administrator). A disk that gives no answer, or says it does not know, is left out.
+/// The tag of a disk: by its serial number, or by what else Windows knows it by where it gives none.
+pub fn tag_of(serial: &str, unique: &str) -> u16 {
+    let given = |s: &&str| s.chars().any(|c| c.is_alphanumeric() && c != '0');
+    let Some(own) = [serial.trim(), unique.trim()].into_iter().find(given) else { return 0 };
+    let hash = crate::alert::mark(&["disk", own]);
+    // 0 stands for not known.
+    ((hash >> 48 ^ hash >> 32 ^ hash >> 16 ^ hash) as u16).max(1)
+}
+
 #[cfg(windows)]
-fn health() -> Vec<Disk> {
+static SPINNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many disks with a motor Windows' storage service lists, for the watts (power_read.rs).
+#[cfg(windows)]
+pub fn spinning() -> usize {
+    SPINNING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a disk has a motor, by the service's MediaType and BusType: 3 is a hard disk. A disk that is only a file, or on another
+/// computer (iSCSI 9, virtual 14, file-backed virtual 15), draws nothing here.
+#[cfg(windows)]
+fn has_motor(media: &str, bus: &str) -> bool {
+    media == "3" && !["9", "14", "15"].contains(&bus)
+}
+
+/// Each physical disk's own word on its health, from Windows' storage service (MSFT_PhysicalDisk, which needs no
+/// administrator). A disk that gives no answer, or says it does not know, is left out. None if the service itself did not
+/// answer to the end.
+#[cfg(windows)]
+fn health() -> Option<Vec<Disk>> {
     use windows::core::{w, BSTR};
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
@@ -339,15 +436,16 @@ fn health() -> Vec<Disk> {
             .ok()?;
         CoSetProxyBlanket(&services, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, None, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE)
             .ok()?;
-        let question = BSTR::from("SELECT FriendlyName, HealthStatus FROM MSFT_PhysicalDisk");
+        let question = BSTR::from("SELECT FriendlyName, HealthStatus, SerialNumber, UniqueId, MediaType, BusType FROM MSFT_PhysicalDisk");
         let flags = WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY;
         let answer = services.ExecQuery(&BSTR::from("WQL"), &question, flags, None).ok()?;
-        let mut disks = Vec::new();
+        let (mut disks, mut motors) = (Vec::new(), 0);
         loop {
             let mut row = [None];
             let mut count = 0;
-            if answer.Next(10_000, &mut row, &mut count).is_err() {
-                break;
+            let said = answer.Next(10_000, &mut row, &mut count);
+            if said.is_err() || said.0 == WBEM_S_TIMEDOUT.0 {
+                return None;
             }
             let Some(row) = row[0].take().filter(|_| count == 1) else { break };
             let get = |name| {
@@ -360,7 +458,9 @@ fn health() -> Vec<Disk> {
                 CoTaskMemFree(Some(copied.0 as *const _));
                 text
             };
-            let name = get(w!("FriendlyName")).and_then(|v| text(&v)).unwrap_or_default();
+            let own = |name| get(name).and_then(|v| text(&v)).unwrap_or_default();
+            motors += has_motor(&own(w!("MediaType")), &own(w!("BusType"))) as usize;
+            let name = own(w!("FriendlyName"));
             // 0 healthy, 1 warning, 2 unhealthy, 5 unknown.
             let health = match get(w!("HealthStatus")).and_then(|v| text(&v)).as_deref() {
                 Some("0") => Health::Good,
@@ -368,14 +468,15 @@ fn health() -> Vec<Disk> {
                 Some("2") => Health::Bad,
                 _ => continue,
             };
-            disks.push(Disk { name: tidy(&name), health });
+            disks.push(Disk { name: tidy(&name), health, tag: tag_of(&own(w!("SerialNumber")), &own(w!("UniqueId"))) });
             if disks.len() >= MOST {
                 break;
             }
         }
+        SPINNING.store(motors, std::sync::atomic::Ordering::Relaxed);
         Some(disks)
     };
-    read().unwrap_or_default()
+    read()
 }
 
 #[cfg(windows)]
@@ -409,7 +510,7 @@ fn raids_in(mdstat: &str, seen: &mut Vec<(String, usize)>) -> Vec<Disk> {
         if let Some((name, rest)) = line.split_once(" : ").filter(|(n, _)| n.starts_with("md")) {
             let runs = rest.split(' ').next() == Some("active");
             (failed, mirror, gaps) = (rest.contains("(F)"), rest.contains(" raid1 "), 0);
-            found.push(Disk { name: tidy(name), health: if runs { Health::Good } else { Health::Bad } });
+            found.push(Disk { name: tidy(name), health: if runs { Health::Good } else { Health::Bad }, tag: 0 });
             continue;
         }
         let Some(last) = found.last_mut().filter(|_| line.starts_with([' ', '\t'])) else { continue };
@@ -459,7 +560,7 @@ fn pools_in(root: &std::path::Path) -> Vec<Disk> {
                 "DEGRADED" => Health::Warning,
                 _ => Health::Bad,
             };
-            Some(Disk { name: tidy(&e.file_name().to_string_lossy()), health })
+            Some(Disk { name: tidy(&e.file_name().to_string_lossy()), health, tag: 0 })
         })
         .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
@@ -471,25 +572,37 @@ fn pools_in(root: &std::path::Path) -> Vec<Disk> {
 const REAL: [&str; 14] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "jfs", "bcachefs"];
 
 #[cfg(unix)]
-fn space() -> Vec<Drive> {
-    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else { return Vec::new() };
-    space_in(&mounts, &|path| {
-        let path = std::ffi::CString::new(path).ok()?;
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-            return None;
-        }
-        let block = stat.f_frsize as u64;
-        Some((stat.f_blocks as u64 * block, stat.f_bavail as u64 * block))
-    })
+fn space(rooms: &mut Rooms) -> Vec<Drive> {
+    let Some(mounts) = mounts_in("/proc/self/mountinfo") else { return Vec::new() };
+    let there = real_mounts(&mounts);
+    rooms.keep(|place| there.iter().any(|t| t.1 == place));
+    space_in(&mounts, &mut |path| rooms.ask(path).flatten())
+}
+
+/// The list of mounts. The name of a folder can be any bytes, and one that is no text hides that drive alone.
+#[cfg(unix)]
+fn mounts_in(file: &str) -> Option<String> {
+    Some(String::from_utf8_lossy(&std::fs::read(file).ok()?).into_owned())
+}
+
+/// The size and the free space of the file system at a place.
+#[cfg(unix)]
+fn room(path: &str) -> Option<(u64, u64)> {
+    let path = std::ffi::CString::new(path).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let block = stat.f_frsize as u64;
+    Some((stat.f_blocks as u64 * block, stat.f_bavail as u64 * block))
 }
 
 /// The drives among the mounts, with the size and the free space that `ask` gives for a place. A device mounted twice,
 /// such as one btrfs volume in two places, counts once. So does a ZFS pool, whose datasets all share its room: each
 /// gives its own files and the pool's free space as its size, so the pool is all their files and the free space
-/// (review040z 1: an empty dataset alone always looks free).
+/// (an empty dataset alone always looks free).
 #[cfg(unix)]
-fn space_in(mounts: &str, ask: &dyn Fn(&str) -> Option<(u64, u64)>) -> Vec<Drive> {
+fn space_in(mounts: &str, ask: &mut dyn FnMut(&str) -> Option<(u64, u64)>) -> Vec<Drive> {
     let mut found: Vec<Drive> = Vec::new();
     let mut devices = Vec::new();
     let mut pools: Vec<(String, usize)> = Vec::new();
@@ -536,13 +649,40 @@ fn real_mounts(mounts: &str) -> Vec<(String, String, Option<String>)> {
 }
 
 #[cfg(unix)]
-fn health() -> Vec<Disk> {
-    crate::linux::helper::found().map(|f| f.disks).unwrap_or_default()
+fn health() -> Option<Vec<Disk>> {
+    Some(crate::linux::helper::found().map(|f| f.disks).unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder's name can be any bytes. One that is no text hides its own drive and no other.
+    #[cfg(unix)]
+    #[test]
+    fn an_odd_name_hides_one_drive_alone() {
+        let file = std::env::temp_dir().join(format!("hud-mounts-{}", std::process::id()));
+        std::fs::write(&file, b"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:2 / /mnt/K\xfcche rw - ext4 /dev/sdb1 rw\n3 1 8:3 / /data rw - ext4 /dev/sdc1 rw\n").unwrap();
+        let mounts = mounts_in(file.to_str().unwrap()).unwrap();
+        let found = space_in(&mounts, &mut |place| ["/", "/data"].contains(&place).then_some((10, 5)));
+        assert_eq!(found.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["/", "/data"]);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    /// A drive that gave no answer and is then unplugged is not waited for any more, so nothing is said of it.
+    #[test]
+    fn a_drive_that_is_gone_is_forgotten() {
+        fn room(place: &str) -> Option<(u64, u64)> {
+            if place == "not there" {
+                std::thread::sleep(Duration::from_secs(600));
+            }
+            Some((10, 5))
+        }
+        let mut rooms: Rooms = Each::new(Duration::from_millis(100), Duration::from_secs(60), room);
+        assert_eq!((rooms.ask("not there"), rooms.waiting()), (None, 1));
+        let _ = space(&mut rooms);
+        assert_eq!(rooms.waiting(), 0);
+    }
 
     #[test]
     fn a_drive_is_low_below_15_percent_and_below_15_gb() {
@@ -578,9 +718,9 @@ mod tests {
             assert!(!d(1000, 100).low(l(0, 15, way)) && d(1000, 10).low(l(0, 15, way)), "the percent left out");
             assert!(!d(1000, 0).low(l(0, 0, way)));
         }
-        // review040z 6: an amount that a person chose holds for a small drive too, and the preset one does not.
+        // An amount that a person chose holds for a small drive too, and the preset one does not.
         assert!(d(32, 4).under_room(l(0, 5, false)) && d(32, 4).under_room(l(0, 5, true)) && !d(32, 12).low(l(0, 15, false)));
-        // review040z 16: near a limit, also for a drive hardly larger than it.
+        // Near a limit, also for a drive hardly larger than it.
         let near = |drive: Drive, l| (drive.under_room(l), drive.nearly(l, Drive::under_room));
         assert_eq!([d(51, 49), d(200, 49), d(200, 51), d(200, 52)].map(|x| near(x, l(0, 50, false))), [(true, false), (true, false), (false, true), (false, false)]);
     }
@@ -594,11 +734,17 @@ mod tests {
         assert_eq!(text, "|10|15|or\nnas:8770|5|2000|and");
         let read = decode_limits(&text);
         assert_eq!([" nas:8770 ", "pi:8770", "new:1", ""].map(|a| limits_of(&read, a)), [all[1].1, Limits::default(), Limits::default(), all[0].1]);
-        // review040z 14: a computer listed at another address keeps its limits; two that change places each keep their own.
+        // A computer listed at another address keeps its limits; two that change places each keep their own.
         let (mut kept, go) = (read.clone(), |a: &str, b: &str| (a.to_string(), b.to_string()));
-        assert!(carry(&mut kept, &[go("nas:8770", "100.64.0.9:8770")]));
+        // A full list has no empty row, and what this computer has stays all the same.
+        let listed = ["100.64.0.9:8770", " pi:8770"].map(String::from);
+        assert!(carry(&mut kept, &[go("nas:8770", "100.64.0.9:8770")], &listed));
         assert_eq!(["100.64.0.9:8770", "nas:8770", ""].map(|a| limits_of(&kept, a)), [all[1].1, Limits::default(), all[0].1]);
-        assert!(!carry(&mut kept, &[go("other:1", "another:1")]));
+        assert!(!carry(&mut kept, &[go("other:1", "another:1")], &listed));
+        let two = [("a:1".to_string(), l(1, 1, false)), ("b:1".to_string(), l(2, 2, false))];
+        let mut swapped = two.to_vec();
+        assert!(carry(&mut swapped, &[go("a:1", "b:1"), go("b:1", "a:1")], &two.clone().map(|t| t.0)));
+        assert_eq!(["a:1", "b:1"].map(|a| limits_of(&swapped, a)), [two[1].1, two[0].1]);
         assert!(decode_limits("nas|5\nnas|5|x|or\n|500|1|or\n\n").is_empty());
     }
 
@@ -606,8 +752,8 @@ mod tests {
     fn drives_are_written_as_json_that_reads_back() {
         let d = Drives {
             drives: vec![Drive { name: "C:".into(), total: 512, free: 64 }, Drive { name: "/mnt/my \"data\"".into(), total: 9, free: 1 }],
-            disks: vec![Disk { name: "Samsung SSD 990".into(), health: Health::Warning }],
-            arrays: vec![Disk { name: "md0".into(), health: Health::Good }],
+            disks: vec![Disk { name: "Samsung SSD 990".into(), health: Health::Warning, tag: 0 }],
+            arrays: vec![Disk { name: "md0".into(), health: Health::Good, tag: 0 }],
             ..Default::default()
         };
         let text = json(&d);
@@ -617,6 +763,42 @@ mod tests {
         );
         assert_eq!(tidy("\u{202e}evil<script>"), "evilscript");
         assert_eq!(Health::from_word("bad"), Some(Health::Bad));
+    }
+
+    /// A disk's tag stays with it and goes to the computers that show it, and is never the number itself.
+    #[test]
+    fn a_disk_has_a_tag_of_its_own() {
+        assert_eq!(tag_of(" S4XBNF0M123456 ", "eui.1"), tag_of("S4XBNF0M123456", "eui.2"));
+        assert_ne!(tag_of("S4XBNF0M123456", ""), tag_of("S4XBNF0M123457", ""));
+        assert!(tag_of("", "eui.1") > 0 && tag_of("0000 0000", "eui.1") == tag_of("", "eui.1"));
+        assert_eq!([tag_of("", " "), tag_of("....", "0")], [0; 2], "not known");
+        let mut d = Drives { disks: vec![Disk { name: "a".into(), health: Health::Bad, tag: 513 }], ..Default::default() };
+        d.disks.push(Disk { name: "a".into(), health: Health::Good, tag: 0 });
+        let text = json(&d);
+        assert!(text.contains(r#""disks":[{"name":"a","health":"bad","tag":513},{"name":"a","health":"good"}]"#), "{text}");
+        #[cfg(windows)]
+        assert_eq!(crate::other::read(format!(r#"{{"host":"pc",{text}}}"#).as_bytes()).unwrap().drives.disks, d.disks);
+        #[cfg(windows)]
+        assert_eq!(crate::other::read(br#"{"host":"pc","disks":[{"name":"a","health":"bad","tag":"x"}]}"#).unwrap().drives.disks[0].tag, 0);
+    }
+
+    /// What the disks said stands over a moment without an answer, and not for good.
+    #[test]
+    fn a_missed_answer_takes_no_disk_away() {
+        let one = vec![Disk { name: "a".into(), health: Health::Bad, tag: 1 }];
+        let mut asked = Asked::default();
+        assert!(asked.due());
+        asked.take(Some(one.clone()));
+        assert_eq!((1..=HEALTH_EVERY).filter(|_| asked.due()).count(), 1, "ten minutes later");
+        for _ in 1..Asked::MISSED {
+            asked.take(None);
+            assert!(asked.disks == one && asked.due(), "asked again at the next round");
+        }
+        asked.take(None);
+        assert!(asked.disks.is_empty() && !asked.due());
+        asked.take(Some(one.clone()));
+        asked.take(None);
+        assert_eq!(asked.disks, one);
     }
 
     #[cfg(unix)]
@@ -634,20 +816,20 @@ mod tests {
             560 381 8:48 /var/lib/taskbar-system-hud /var/lib/taskbar-system-hud rw - ext4 /dev/sdd rw,discard\n\
             561 381 8:64 / /srv/data ro,relatime - ext4 /dev/sde rw\n");
         assert_eq!(kept.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["/", "/var/lib/taskbar-system-hud", "/srv/data"]);
-        // review040l F21: the datasets of one pool are one, and a medium that cannot be written to is left out.
+        // The datasets of one pool are one, and a medium that cannot be written to is left out.
         let found = real_mounts("1 0 0:1 / /vault rw - zfs vault rw\n2 0 0:2 / /srv/b rw - zfs vault/a/b rw\n3 0 11:0 / /media rw - vfat /dev/sr0 ro\n");
         let vault = || Some("vault".to_string());
         assert_eq!(found, [("vault".into(), "/vault".into(), vault()), ("vault/a/b".into(), "/srv/b".into(), vault())]);
     }
 
-    /// review040z 1: a pool of 10 TB with its files in a dataset below it is as full as the pool is.
+    /// A pool of 10 TB with its files in a dataset below it is as full as the pool is.
     #[cfg(unix)]
     #[test]
     fn a_zfs_pool_is_one_drive_as_full_as_the_pool() {
         let mounts = "1 0 0:1 / /vault rw - zfs vault rw\n2 0 0:2 / /vault/media rw - zfs vault/media rw\n3 0 0:3 / /vault/docs rw - zfs vault/docs rw\n\
             4 0 0:2 / /srv/media rw - zfs vault/media rw\n5 0 8:1 / / rw - ext4 /dev/sda1 rw\n";
         let pool = |free: u64| {
-            let found = space_in(mounts, &|path| match path {
+            let found = space_in(mounts, &mut |path| match path {
                 "/vault" => Some((free, free)),
                 "/vault/media" => Some((9000 * GB + free, free)),
                 "/vault/docs" => Some((700 * GB + free, free)),
@@ -681,7 +863,7 @@ mod tests {
         let found: Vec<(String, Health)> = raids_in(mdstat, &mut Vec::new()).into_iter().map(|d| (d.name, d.health)).collect();
         assert_eq!(found, [("md0".into(), Health::Good), ("md1".into(), Health::Warning), ("md2".into(), Health::Bad)]);
         assert!(raids_in("Personalities : \nunused devices: <none>\n", &mut Vec::new()).is_empty());
-        // review040l F5 and F16: the settings of a firmware RAID, a new disk being filled, and a NAS maker's system
+        // The settings of a firmware RAID, a new disk being filled, and a NAS maker's system
         // mirror with empty bays are no trouble; a mirror that lost a disk is.
         let healthy = "md126 : active raid1 sda[1] sdb[0]\n      1953511424 blocks super external:/md127/0 [2/2] [UU]\n\n\
             md127 : inactive sdb[1](S) sda[0](S)\n      6306 blocks super external:imsm\n\n\
@@ -692,7 +874,7 @@ mod tests {
         assert!(found.iter().all(|d| d.health == Health::Good) && found.len() == 3, "{found:?}");
         let lost = raids_in("md1 : active raid1 sda1[0]\n      100 blocks super 1.2 [2/1] [U_]\n\nmd2 : active raid1 sda1[0] sdb1[1] sdc1[2](F) sdd1[3]\n      100 blocks [4/3] [UU_U]\n", &mut Vec::new());
         assert!(lost.iter().all(|d| d.health == Health::Warning) && lost.len() == 2);
-        // review040z 3 and 12: the failed disk taken out; a mirror of four that loses its last ones while it is watched;
+        // The failed disk taken out; a mirror of four that loses its last ones while it is watched;
         // a RAID6 without two disks while the first new one fills; and one that waits its turn.
         let state = |kind: &str, map: &str, more: &str, seen: &mut Vec<(String, usize)>| {
             raids_in(&format!("md7 : active {kind} sda1[0] sdb1[1]\n      100 blocks [4/3] [{map}]\n{more}"), seen)[0].health
@@ -716,6 +898,14 @@ mod tests {
         assert_eq!(found, [("cold".into(), Health::Warning), ("lost".into(), Health::Bad), ("vault".into(), Health::Good)]);
     }
 
+    /// Only a hard disk that is really here spins.
+    #[cfg(windows)]
+    #[test]
+    fn a_disk_with_a_motor_is_told_from_the_others() {
+        let spins = [("3", "11"), ("3", "7"), ("4", "17"), ("0", "7"), ("", ""), ("3", "15"), ("3", "9")].map(|(m, b)| has_motor(m, b));
+        assert_eq!(spins, [true, true, false, false, false, false, false]);
+    }
+
     /// Reads this computer's drives, to look at by eye.
     #[test]
     #[ignore = "reads this machine; run with --ignored --nocapture"]
@@ -724,7 +914,9 @@ mod tests {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
-        println!("{:#?}", space());
+        println!("{:#?}", space(&mut rooms()));
         println!("{:#?}", health());
+        #[cfg(windows)]
+        println!("{} with a motor", spinning());
     }
 }

@@ -24,14 +24,14 @@ impl Span {
 
     /// Keeps the span inside what there is to show. A span longer than that is set to all of it.
     pub fn inside(self, all: Span) -> Span {
-        let long = self.long().clamp(SHORTEST, all.long().max(SHORTEST));
-        let from = if all.long() <= long { all.to - long } else { self.from.clamp(all.from, all.to - long) };
+        let long = crate::within(self.long(), SHORTEST, all.long());
+        let from = if all.long() <= long { all.to - long } else { crate::within(self.from, all.from, all.to - long) };
         Span { from, to: from + long }
     }
 
     /// Makes the span `factor` times as long and leaves the moment `at` where it is on the screen.
     pub fn zoom(self, at: f64, factor: f64, all: Span) -> Span {
-        let long = (self.long() * factor).clamp(SHORTEST, all.long().max(SHORTEST));
+        let long = crate::within(self.long() * factor, SHORTEST, all.long());
         let share = ((at - self.from) / self.long()).clamp(0.0, 1.0);
         let from = at - share * long;
         Span { from, to: from + long }.inside(all)

@@ -3,7 +3,7 @@
 //! Windows, and speaks up only when the Store has not installed the update by itself; there the choice begins ticked.
 //! The download asks GitHub for the number of the latest release, and only once the person has ticked it.
 
-use crate::lang::{fill, tr};
+use crate::lang::{fill, tr, Lang};
 use crate::{read_number, save_number, Name, OWN_KEY};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -19,8 +19,11 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 const NOW: &str = env!("CARGO_PKG_VERSION");
 /// The version that WHATS_NEW is about. A test fails until both are renewed for the next one.
 #[cfg(test)]
-const ABOUT: &str = "1.1.0";
-const WHATS_NEW: &str = texts!("The CPU temperature now shows on more computers, and MSI Afterburner's reading is used where it is running.");
+const ABOUT: &str = "1.2.0";
+/// Windows shows no more than four lines of a notice, so this is short. The second is left out while all alerts are off.
+const WHATS_NEW: &str = texts!("Finished days of your log now go to Documents, where a service like OneDrive may copy them.");
+const BATTERY: &str = texts!("Battery warnings are on.");
+const WHERE: &str = texts!("Click for Settings.");
 const WAITING: &str = texts!("A newer version is waiting in the Microsoft Store. Click here to open the Store and update.");
 
 const OUT: &str = texts!("Version {0} is out. Click here to open its page.");
@@ -42,10 +45,15 @@ const AGAIN: u32 = 30;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Page {
-    WhatsNew,
+    /// The program's own settings.
+    Settings,
+    /// The releases on GitHub.
+    Releases,
     Store,
 }
 
+/// When the last note went out. The next one waits as an alert does, or it would take the first one's place at once.
+static LAST_NOTE: Mutex<Option<Instant>> = Mutex::new(None);
 static WAITING_NOTES: Mutex<VecDeque<(String, Page)>> = Mutex::new(VecDeque::new());
 /// What a click on the notice that is on show opens; none when it is an alert's, which opens the panel.
 static ON_SHOW: Mutex<Option<Page>> = Mutex::new(None);
@@ -60,9 +68,16 @@ pub fn start() {
         }
         there
     };
+    // An uninstall takes the choices away and leaves the log, if the person says so. Its days are a sign of an older version too.
+    // They are in the program's own folder. The archive is not looked for here: it can be slow or away, and the meters wait.
+    let used_before = used_before || crate::log::folder().is_some_and(|own| crate::log::older_days(&own, crate::dates::day_of(crate::dates::now())));
     let saved = read_number(OWN_KEY, VERSION);
     if is_news(saved, used_before, number(NOW)) {
-        add(fill("Updated to version {0}.", &[&NOW]) + " " + tr(WHATS_NEW), Page::WhatsNew);
+        let (text, page) = updated(crate::lang::current(), NOW, crate::alert::on());
+        add(text, page);
+        if saved.is_none_or(|before| before < number("1.2.0")) && crate::choices::was_cut() {
+            add(tr("Your log was set to keep days for more than ten years. Ten years is now the longest, so it keeps them for ten.").to_string(), Page::Settings);
+        }
     }
     if saved != Some(number(NOW)) {
         save_number(VERSION, number(NOW));
@@ -78,13 +93,19 @@ pub fn set_on(on: bool) -> bool {
     save_number(TELL, on as u32)
 }
 
-fn number(version: &str) -> u32 {
+pub fn number(version: &str) -> u32 {
     version.split('.').take(3).fold(0, |n, part| n << 8 | part.parse::<u32>().unwrap_or(0).min(255))
 }
 
 /// Versions before 1.1.0 saved no number, so their choices are the only sign of them.
 fn is_news(saved: Option<u32>, used_before: bool, now: u32) -> bool {
     saved.map_or(used_before, |before| before < now)
+}
+
+/// What the notice after an update says, and what a click on it opens.
+fn updated(lang: Lang, version: &str, alerts: bool) -> (String, Page) {
+    let all = [Some(lang.fill("Updated to version {0}.", &[&version])), Some(lang.tr(WHATS_NEW).into()), alerts.then(|| lang.tr(BATTERY).into()), Some(lang.tr(WHERE).into())];
+    (all.into_iter().flatten().collect::<Vec<String>>().join(" "), Page::Settings)
 }
 
 fn add(text: String, page: Page) {
@@ -98,7 +119,7 @@ fn keep_asking() {
     loop {
         // Not in the rush after sign-in. Then a tick in the menu counts within some minutes.
         std::thread::sleep(Duration::from_secs(300));
-        // Once a day, kept between runs, so that restarting the meters does not ask again (review 110 F3).
+        // Once a day, kept between runs, so that restarting the meters does not ask again.
         let today = day_now();
         if on() && ask_today(read_number(OWN_KEY, ASKED), today) {
             save_number(ASKED, today);
@@ -117,7 +138,7 @@ fn ask_the_store() {
         .and_then(|asked| asked.join())
         .and_then(|updates| updates.Size());
     // No answer, such as without a network, says nothing either way.
-    // The tick is read again now: it may have been turned off while the Store answered (review 110 F9).
+    // The tick is read again now: it may have been turned off while the Store answered.
     if let Some(count) = waiting.ok().filter(|_| on()) {
         if told_now(count > 0, PATIENCE) {
             add(tr(WAITING).to_string(), Page::Store);
@@ -135,7 +156,7 @@ fn ask_github() {
         save_number(WHICH, number(&name));
     }
     if told_now(newer, 0) {
-        add(fill(OUT, &[&name]), Page::WhatsNew);
+        add(fill(OUT, &[&name]), Page::Releases);
     }
 }
 
@@ -200,7 +221,7 @@ fn look(waiting: bool, (seen, told): (u32, u32), today: u32, patience: u32) -> (
 }
 
 /// Shows the next notice by the way given: an alert first; a note only when no alert waits or has just gone out, so
-/// that a note never takes an alert's place (review 110 F1).
+/// that a note never takes an alert's place.
 pub fn next(now: Instant, mut notify: impl FnMut(&str, bool) -> bool) {
     if let Some(notice) = crate::alert::take(now) {
         if notify(&notice, true) {
@@ -209,16 +230,22 @@ pub fn next(now: Instant, mut notify: impl FnMut(&str, bool) -> bool) {
             crate::alert::give_back(&notice);
         }
     } else if crate::alert::quiet(now) {
-        show(|note| notify(note, false));
+        show(now, |note| notify(note, false));
     }
 }
 
-/// Shows the next note, if there is one, by the way given; it waits when that says it could not be shown.
-fn show(notify: impl FnOnce(&str) -> bool) {
+/// Shows the next note, if there is one and none went out just now, by the way given; it waits when that says it could not be
+/// shown.
+fn show(now: Instant, notify: impl FnOnce(&str) -> bool) {
+    let mut last = LAST_NOTE.lock().unwrap();
+    if last.is_some_and(|last| now.duration_since(last) < crate::alert::NEXT_AFTER) {
+        return;
+    }
     let mut notes = WAITING_NOTES.lock().unwrap();
     if let Some((text, page)) = notes.pop_front() {
         if notify(&text) {
             *ON_SHOW.lock().unwrap() = Some(page);
+            *last = Some(now);
         } else {
             notes.push_front((text, page));
         }
@@ -230,11 +257,15 @@ fn replaced() {
     *ON_SHOW.lock().unwrap() = None;
 }
 
-/// Opens the page of the note that was clicked. False when the notice was not one of these.
-pub fn clicked() -> bool {
+/// Opens the page of the note that was clicked, or the settings by the way given. False when the notice was not one of these.
+pub fn clicked(settings: impl FnOnce()) -> bool {
     let Some(page) = ON_SHOW.lock().unwrap().take() else { return false };
     let page: &HSTRING = match page {
-        Page::WhatsNew => h!("https://github.com/GeodeForge/taskbar-system-hud/releases"),
+        Page::Settings => {
+            settings();
+            return true;
+        }
+        Page::Releases => h!("https://github.com/GeodeForge/taskbar-system-hud/releases"),
         Page::Store => h!("ms-windows-store://downloadsandupdates"),
     };
     unsafe {
@@ -246,7 +277,6 @@ pub fn clicked() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lang::Lang;
 
     #[test]
     fn what_is_new_is_about_this_version() {
@@ -277,7 +307,7 @@ mod tests {
         }
         assert_eq!(told, [1003, 1033, 1063]);
         assert_eq!(look(false, kept, 1070, PATIENCE), ((0, 0), false));
-        // A clock that was ahead and is put right neither tells again nor waits again (review 110 F4).
+        // A clock that was ahead and is put right neither tells again nor waits again.
         assert_eq!(look(true, (2000, 2000), 1070, PATIENCE), ((1070, 1070), false));
         assert_eq!(look(true, (2000, 2000), 1070, 0), ((1070, 1070), false));
         assert_eq!(look(true, (0, 0), 1070, 0), ((1070, 1070), true));
@@ -294,7 +324,7 @@ mod tests {
     #[test]
     fn the_notes_fit_a_notice_in_every_language() {
         for lang in Lang::ALL {
-            for text in [lang.fill("Updated to version {0}.", &[&"10.10.10"]) + " " + lang.tr(WHATS_NEW), lang.tr(WAITING).to_string(), lang.fill(OUT, &[&"10.10.10"])] {
+            for text in [updated(lang, "10.10.10", true).0, lang.tr(WAITING).to_string(), lang.fill(OUT, &[&"10.10.10"])] {
                 assert!(text.encode_utf16().count() <= 255, "{lang:?}: {text}");
             }
         }
@@ -318,12 +348,56 @@ mod tests {
     #[test]
     fn a_note_that_could_not_be_shown_waits() {
         add("one".into(), Page::Store);
-        show(|_| false);
+        let start = Instant::now();
+        show(start, |_| false);
         assert_eq!(WAITING_NOTES.lock().unwrap().len(), 1);
-        show(|text| text == "one");
+        show(start, |text| text == "one");
         assert!(WAITING_NOTES.lock().unwrap().is_empty());
         assert_eq!(*ON_SHOW.lock().unwrap(), Some(Page::Store));
         replaced();
-        assert!(!clicked());
+        assert!(!clicked(|| panic!("no note is on show")));
+        // The one after an update opens the settings, once.
+        add("two".into(), Page::Settings);
+        // Not at once after the first, whose place it would take.
+        show(start + Duration::from_secs(9), |_| panic!("too soon"));
+        show(start + Duration::from_secs(10), |text| text == "two");
+        let mut opened = 0;
+        assert!(clicked(|| opened += 1) && !clicked(|| panic!("clicked already")) && opened == 1);
+    }
+
+    /// Windows shows no more than four lines of a notice's text, and a notice is 364 wide at 100%, with 16 left free at
+    /// each side. A picture beside the text can take 64 more. Measured in the fonts that Windows writes these languages in.
+    #[test]
+    fn what_is_new_is_shown_whole() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::*;
+        let lines = |lang: Lang, text: &str| unsafe {
+            let face = match lang {
+                Lang::Zh => w!("Microsoft YaHei UI"),
+                Lang::Ja => w!("Yu Gothic UI"),
+                _ => w!("Segoe UI"),
+            };
+            let dc = CreateCompatibleDC(None);
+            let font = CreateFontW(-56, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face);
+            let before = SelectObject(dc, font.into());
+            let high = |text: &str| {
+                let mut area = RECT { right: 4 * 268, ..Default::default() };
+                DrawTextW(dc, &mut text.encode_utf16().collect::<Vec<_>>(), &mut area, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                area.bottom
+            };
+            let lines = high(text) / high("A");
+            SelectObject(dc, before);
+            let _ = (DeleteObject(font.into()), DeleteDC(dc));
+            lines
+        };
+        for lang in Lang::ALL {
+            let (whole, page) = updated(lang, NOW, true);
+            assert_eq!(page, Page::Settings);
+            assert!((2..=4).contains(&lines(lang, &whole)), "{lang:?}: {} lines: {whole}", lines(lang, &whole));
+            // Settings is called what it is called elsewhere.
+            assert!(lang.tr(WHERE).contains(lang.tr("Settings")), "{lang:?}");
+            assert!(!updated(lang, NOW, false).0.contains(lang.tr(BATTERY)) && whole.contains(lang.tr(BATTERY)));
+        }
+        assert!(lines(Lang::En, "A short one.") == 1 && lines(Lang::En, &"A long line of plain words. ".repeat(12)) > 4, "it counts lines");
     }
 }

@@ -1,6 +1,6 @@
 //! The gold triangle that says something needs a look (alert.rs): point down, with a thin dark outline. It sits in the
-//! top right corner of the icon by the clock, and over the middle of a computer's name under its mini bars. It always
-//! pulses, whatever Windows' "Animation effects" say, since it stands for trouble and goes when it has been seen.
+//! top right corner of the icon by the clock, and over the middle of a computer's name under its mini bars. It
+//! pulses, or stands still at full strength where Windows' "Animation effects" are off, until it has been seen.
 
 use crate::paint::Rgb;
 
@@ -35,13 +35,17 @@ fn name_at(seconds: f32) -> f32 {
     eased(1.0 - part.min(1.0 - part) / NAME_SWELL)
 }
 
-/// How strongly the icon's triangle shows now, and the one over a name.
-pub fn icon_now() -> f32 {
-    icon_at(clock())
+fn strength(at: fn(f32) -> f32, seconds: f32, moving: bool) -> f32 {
+    if moving { at(seconds) } else { 1.0 }
 }
 
-pub fn name_now() -> f32 {
-    name_at(clock())
+/// How strongly the icon's triangle shows now, and the one over a name. `moving` says whether Windows lets things move.
+pub fn icon_now(moving: bool) -> f32 {
+    strength(icon_at, clock(), moving)
+}
+
+pub fn name_now(moving: bool) -> f32 {
+    strength(name_at, clock(), moving)
 }
 
 /// How much of a pixel the triangle's gold and its outline cover. The pixel is given by its middle, from the top left
@@ -82,6 +86,16 @@ mod tests {
             assert!(cover(0.2, width * TALL - 0.2, width) == (0.0, 0.0), "{width}: nothing beside the point");
             let edge: f32 = (0..width as i32).map(|x| cover(x as f32 + 0.5, width * 0.4, width).1).sum();
             assert!(edge > 0.8, "{width}: {edge}");
+        }
+    }
+
+    /// With Windows' "Animation effects" off, neither moves, and both show at full strength.
+    #[test]
+    fn it_stands_still_when_windows_says_so() {
+        for i in 0..600 {
+            let t = i as f32 / 100.0;
+            assert_eq!((strength(icon_at, t, false), strength(name_at, t, false)), (1.0, 1.0), "{t}");
+            assert_eq!((strength(icon_at, t, true), strength(name_at, t, true)), (icon_at(t), name_at(t)), "{t}");
         }
     }
 

@@ -37,6 +37,8 @@ pub struct Link {
     pub name: String,
     pub wireless: bool,
     driver: Option<String>,
+    /// Neither a cable nor Wi-Fi by what the kernel says, as a VPN's.
+    other: bool,
 }
 
 pub fn links() -> Vec<Link> {
@@ -60,10 +62,31 @@ pub fn links_in(root: &Path) -> Vec<Link> {
         let driver = std::fs::read_link(dir.join("device/driver"))
             .ok()
             .and_then(|d| d.file_name().map(|n| tidy(&n.to_string_lossy())));
-        found.push(Link { name: tidy(&name), wireless: dir.join("wireless").exists() || dir.join("phy80211").exists(), driver });
+        found.push(Link { name: tidy(&name), wireless: dir.join("wireless").exists() || dir.join("phy80211").exists(), driver, other: false });
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found
+}
+
+/// The links whose traffic is counted: the connected hardware. Where none is connected, as in a container, whose link is not
+/// hardware, those that lead out (`ways`); what a VPN there carries goes through its Ethernet too, so then only that counts.
+/// None where nothing says which: there is no hardware at all and no way out.
+pub fn counted_in(root: &Path, ways: impl FnOnce() -> Vec<String>) -> Option<Vec<Link>> {
+    let hardware = links_in(root);
+    if !hardware.is_empty() {
+        return Some(hardware);
+    }
+    let read = |name: &str, file: &str| std::fs::read_to_string(root.join(name).join(file)).unwrap_or_default();
+    let mut out: Vec<String> = ways().into_iter().filter(|w| root.join(w).exists() && read(w, "operstate").trim() != "down").collect();
+    out.sort();
+    out.dedup();
+    const ETHERNET: &str = "1";
+    let mut found: Vec<Link> = out.into_iter().map(|name| Link { other: read(&name, "type").trim() != ETHERNET, name, wireless: false, driver: None }).collect();
+    if found.iter().any(|l| !l.other) {
+        found.retain(|l| !l.other);
+    }
+    let has_hardware = || std::fs::read_dir(root).is_ok_and(|all| all.flatten().any(|e| e.path().join("device").exists()));
+    (!found.is_empty() || has_hardware()).then_some(found)
 }
 
 /// A link's name as the connection line shows it. Debian and Ubuntu name a USB adapter enx (or wlx) and its hardware
@@ -81,6 +104,9 @@ fn describe(links: &[Link]) -> String {
         return "Not connected".into();
     }
     let each = links.iter().map(|l| {
+        if l.other {
+            return shown_name(&l.name).to_string();
+        }
         let kind = if l.wireless { "Wi-Fi" } else { "Ethernet" };
         let driver = l.driver.as_ref().map(|d| format!(" ({d})")).unwrap_or_default();
         format!("{kind} \u{b7} {}{driver}", shown_name(&l.name))
@@ -91,7 +117,7 @@ fn describe(links: &[Link]) -> String {
 /// The connections whose traffic the Net meter counts. Linux gives a Wi-Fi network's name only through a wireless
 /// tool, so it is not read here.
 pub fn connection(_names: bool) -> Option<String> {
-    Some(describe(&links()))
+    counted_in(Path::new("/sys/class/net"), crate::linux::watched::ways_out).map(|l| describe(&l))
 }
 
 #[cfg(test)]
